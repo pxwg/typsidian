@@ -564,7 +564,7 @@ export interface DollarAutoPairResult {
  */
 export function computeDollarAutoPairEdits(
   doc: Text,
-  ranges: readonly { from: number; to: number; empty: boolean }[]
+  ranges: readonly { from: number; to: number; empty: boolean; head?: number }[]
 ): DollarAutoPairResult {
   const changes: DollarPairChange[] = [];
   const selectionRanges: Array<{ anchor: number; head: number }> = [];
@@ -590,10 +590,16 @@ export function computeDollarAutoPairEdits(
       const selLen = range.to - range.from;
       const selected = doc.sliceString(range.from, range.to);
       changes.push({ from: range.from, to: range.to, insert: `$${selected}$` });
-      selectionRanges.push({
-        anchor: range.from + offset + 1,
-        head: range.from + offset + 1 + selLen,
-      });
+      // Preserve the original selection direction: if the user selected
+      // right-to-left (head === from), keep the caret at the opening delimiter.
+      const isBackward = range.head !== undefined && range.head === range.from;
+      const contentStart = range.from + offset + 1;
+      const contentEnd = contentStart + selLen;
+      selectionRanges.push(
+        isBackward
+          ? { anchor: contentEnd, head: contentStart }
+          : { anchor: contentStart, head: contentEnd }
+      );
       offset += 2;
     }
   }

@@ -15,6 +15,11 @@ function sel(from, to) {
   return { from, to, empty: false };
 }
 
+// Backward (right-to-left) selection: head is at `from`, anchor is at `to`.
+function selBack(from, to) {
+  return { from, to, empty: false, head: from };
+}
+
 test('single cursor — inserts $$ and places cursor between them', () => {
   const d = doc('hello world');
   const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [cursor(5)]);
@@ -101,6 +106,15 @@ test('multi-cursor mix — insert then skip has correct post-change positions', 
     { anchor: 3, head: 3 },
     { anchor: 7, head: 7 },
   ]);
+});
+
+test('backward selection — wraps with $ and preserves backward orientation', () => {
+  // User selected 'world' right-to-left: head=6, anchor=11.
+  // After wrapping: content is at [7,12], head stays at 7 (opening $+1), anchor at 12.
+  const d = doc('hello world');
+  const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [selBack(6, 11)]);
+  assert.deepEqual(changes, [{ from: 6, to: 11, insert: '$world$' }]);
+  assert.deepEqual(selectionRanges, [{ anchor: 12, head: 7 }]);
 });
 
 test('multi-cursor selections — offsets across multiple wrap operations', () => {
