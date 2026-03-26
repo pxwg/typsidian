@@ -572,6 +572,30 @@ export default function App() {
     display: inline-block;
     vertical-align: baseline;
   }
+
+  .typst-code-block {
+    overflow-x: auto;
+  }
+
+  /* Math source editing style: italic monospace, inspired by Obsidian's inline
+     math appearance. Applied to the raw $...$ text when an editing island is
+     active or the selection spans the node. The !important overrides are needed
+     because .cm-editor sets a blanket font-family on all content. */
+  .cm-typst-math-source {
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, monospace !important;
+    font-style: italic !important;
+    opacity: 0.9;
+  }
+
+  /* Token-level Typst math syntax highlighting (One Dark-inspired palette). */
+  .cm-typst-math-delimiter { color: #546e7a; }
+  .cm-typst-math-ident     { color: #82aaff; }
+  .cm-typst-math-number    { color: #f78c6c; }
+  .cm-typst-math-operator  { color: #89ddff; }
+  .cm-typst-math-accent    { color: #c792ea; }
+  .cm-typst-math-bracket   { color: #89ddff; }
+  .cm-typst-math-hash      { color: #c792ea; }
+  .cm-typst-math-string    { color: #c3e88d; }
       `}</style>
 
       <div className="typsidian-shell">

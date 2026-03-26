@@ -5,6 +5,7 @@ import {
   ViewPlugin,
   ViewUpdate,
   WidgetType,
+  keymap,
 } from '@codemirror/view';
 import {
   Annotation,
@@ -17,8 +18,11 @@ import {
   Transaction,
 } from '@codemirror/state';
 import {
+  collectSelectionRevealNodeIds,
+  computeDollarAutoPairEdits,
   computeDocChangedNodes,
   DocRevision,
+  findMathNodeBySelection,
   MathNode,
   MathArchivedEntry,
   MathNodeViewState,
@@ -27,6 +31,8 @@ import {
   RenderTicket,
   restoreArchivedEntry,
   selectionTouchesNode,
+  tokenizeTypstMath,
+  MathTokenType,
   TypstAstNode,
 } from './mathPreviewModel';
 
@@ -1325,6 +1331,234 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
   );
 }
 
+function createMathInteractionHandlers(): Extension {
+  return EditorView.domEventHandlers({
+    compositionstart(_event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const main = view.state.selection.main;
+      const node = findMathNodeBySelection(previewState.nodes, main.from, main.to, {
+        includeCaretBoundaries: true,
+      });
+      if (node == null) return false;
+
+      view.dispatch({
+        effects: [
+          setCompositionStateEffect.of({
+            compositionNodeId: node.id,
+            pendingCompositionExitNodeId: null,
+          }),
+          applyMathIntentEffect.of({
+            type: 'enter',
+            nodeId: node.id,
+            selection: view.state.selection,
+          }),
+        ],
+      });
+      return false;
+    },
+    compositionend(_event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const nodeId = previewState.compositionNodeId ?? previewState.editingNodeId;
+      if (nodeId == null) return false;
+
+      view.dispatch({
+        effects: applyMathIntentEffect.of({
+          type: 'enter',
+          nodeId,
+          selection: view.state.selection,
+        }),
+      });
+      view.dispatch({
+        effects: setCompositionStateEffect.of({
+          compositionNodeId: null,
+          pendingCompositionExitNodeId: nodeId,
+        }),
+      });
+      return false;
+    },
+    keydown(event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const main = view.state.selection.main;
+      if (main.empty && previewState.editingNodeId == null) {
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'start');
+          const entry =
+            boundaryNode != null
+              ? {
+                  node: boundaryNode,
+                  anchor: getInteriorSelectionAnchor(boundaryNode, 'forward'),
+                }
+              : findNodeForDirectionalEntry(
+                  view.state,
+                  previewState.nodes,
+                  main.head,
+                  'forward'
+                );
+          if (entry != null) {
+            event.preventDefault();
+            view.dispatch({
+              selection: { anchor: entry.anchor },
+              effects: applyMathIntentEffect.of({
+                type: 'enter',
+                nodeId: entry.node.id,
+                selection: EditorSelection.single(entry.anchor),
+              }),
+              scrollIntoView: true,
+            });
+            return true;
+          }
+        }
+
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'end');
+          const entry =
+            boundaryNode != null
+              ? {
+                  node: boundaryNode,
+                  anchor: getInteriorSelectionAnchor(boundaryNode, 'backward'),
+                }
+              : findNodeForDirectionalEntry(
+                  view.state,
+                  previewState.nodes,
+                  main.head,
+                  'backward'
+                );
+          if (entry != null) {
+            event.preventDefault();
+            view.dispatch({
+              selection: { anchor: entry.anchor },
+              effects: applyMathIntentEffect.of({
+                type: 'enter',
+                nodeId: entry.node.id,
+                selection: EditorSelection.single(entry.anchor),
+              }),
+              scrollIntoView: true,
+            });
+            return true;
+          }
+        }
+      }
+
+      const editingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
+      if (editingNode == null) return false;
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        view.dispatch({
+          effects: applyMathIntentEffect.of({ type: 'leave-current' }),
+        });
+        return true;
+      }
+
+      return false;
+    },
+  });
+}
+
+// Auto-pair `$` delimiter: inserts `$$` and places the cursor between them.
+// Wraps an existing selection with `$...$` if one is active.
+// Skips over an existing `$` if the cursor is immediately before one.
+// Suppressed inside math editing islands and during IME composition.
+// Multi-cursor aware: each range's post-change position accounts for prior insertions.
+function createDollarAutoPairKeymap(): Extension {
+  return keymap.of([
+    {
+      key: '$',
+      run(view): boolean {
+        const state = view.state;
+        const previewState = state.field(mathPreviewStateField);
+
+        // Don't auto-pair inside an active math editing island.
+        if (previewState.editingNodeId != null) {
+          return false;
+        }
+
+        // Don't auto-pair during IME composition.
+        if (previewState.compositionNodeId != null) {
+          return false;
+        }
+
+        const result = computeDollarAutoPairEdits(state.doc, state.selection.ranges);
+
+        view.dispatch({
+          changes: result.changes,
+          selection: EditorSelection.create(
+            result.selectionRanges.map((sr) =>
+              sr.anchor === sr.head
+                ? EditorSelection.cursor(sr.anchor)
+                : EditorSelection.range(sr.anchor, sr.head)
+            ),
+            state.selection.mainIndex
+          ),
+        });
+        return true;
+      },
+    },
+  ]);
+}
+
+// Module-level Decoration.mark instances for each math token type.
+// Reusing these objects avoids allocations on every decoration rebuild.
+const mathSourceMarkBase = Decoration.mark({ class: 'cm-typst-math-source' });
+const mathSourceTokenMarks: Record<MathTokenType, Decoration> = {
+  delimiter: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-delimiter' }),
+  ident: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-ident' }),
+  number: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-number' }),
+  operator: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-operator' }),
+  accent: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-accent' }),
+  bracket: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-bracket' }),
+  hash: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-hash' }),
+  string: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-string' }),
+};
+
+// Build token-level mark decorations for all math source ranges that are
+// currently visible as editable text (editing-island or selection-reveal).
+//
+// Uses a StateField so decorations cover the *entire document*, not just the
+// visible viewport, giving consistent syntax highlighting page-wide.
+//
+// Each math node's source is tokenized with `tokenizeTypstMath`, and each
+// token receives both the base `cm-typst-math-source` class (italic monospace
+// font) and a token-specific class (e.g. `cm-typst-math-ident`, `…-number`).
+// Character gaps between tokens also receive the base class, so the full
+// $...$ range is styled uniformly.
+function buildMathSourceHighlightDecorations(state: EditorState): DecorationSet {
+  const previewState = state.field(mathPreviewStateField);
+  const builder = new RangeSetBuilder<Decoration>();
+
+  for (const node of previewState.nodes) {
+    if (node.to > state.doc.length) continue;
+
+    const viewState = previewState.viewStates.get(node.id);
+    const isSourceVisible =
+      viewState?.kind === 'editing-island' ||
+      previewState.selectionRevealNodeIds.has(node.id);
+
+    if (!isSourceVisible) continue;
+
+    // Tokenize and emit non-overlapping marks covering the entire node range.
+    const source = state.doc.sliceString(node.from, node.to);
+    const tokens = tokenizeTypstMath(source, node.from);
+    let lastPos = node.from;
+
+    for (const token of tokens) {
+      if (token.from > lastPos) {
+        // Gap (whitespace / unrecognized chars): apply base font class only.
+        builder.add(lastPos, token.from, mathSourceMarkBase);
+      }
+      builder.add(token.from, token.to, mathSourceTokenMarks[token.type]);
+      lastPos = token.to;
+    }
+
+    // Trailing gap after last token.
+    if (lastPos < node.to) {
+      builder.add(lastPos, node.to, mathSourceMarkBase);
+    }
+  }
+
+  return builder.finish();
+}
+
 export function typstRichMath(api: TypstParseAPI): Extension {
   const expansionBarrierFilter = EditorState.transactionFilter.of((tr) => {
     if (tr.annotation(bypassExpansionBarrierAnnotation) === true) {
@@ -1420,6 +1654,20 @@ export function typstRichMath(api: TypstParseAPI): Extension {
     }
   );
 
+  // Page-wide math source highlight: marks $...$ source ranges with
+  // cm-typst-math-source when their source is visible (editing-island or
+  // selection-reveal). Uses StateField so it covers the full document, not
+  // just the visible viewport.
+  const mathSourceHighlightField = StateField.define<DecorationSet>({
+    create(state) {
+      return buildMathSourceHighlightDecorations(state);
+    },
+    update(_value, tr) {
+      return buildMathSourceHighlightDecorations(tr.state);
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
   return [
     mathPreviewStateField,
     expansionBarrierFilter,
@@ -1428,6 +1676,9 @@ export function typstRichMath(api: TypstParseAPI): Extension {
     createBlockMathOverlayPlugin(),
     createExpansionBarrierPlugin(),
     inlineMathPreviewPlugin,
+    mathSourceHighlightField,
+    createMathInteractionHandlers(),
+    createDollarAutoPairKeymap(),
     createParseScheduler(api),
     createRenderScheduler(api),
   ];
