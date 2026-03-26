@@ -203,7 +203,7 @@ export default function App() {
             console.error("Typst render failed:", e);
             return `<span style="color: #ef4444; border: 1px dashed #ef4444; padding: 2px 4px;">Error</span>`;
           }
-        }
+        },
       }),
     ];
   }, [wasmReady]);
@@ -276,6 +276,10 @@ export default function App() {
         value={INITIAL_DOC}
         height="100%"
         theme="dark"
+        basicSetup={{
+          highlightActiveLine: false,
+          highlightActiveLineGutter: false,
+        }}
         extensions={extensions}
         style={{ height: "100%" }}
       />

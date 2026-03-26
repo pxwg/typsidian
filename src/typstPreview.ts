@@ -103,7 +103,9 @@ class MathWidget extends WidgetType {
     }
 
     if (this.isMultiLine) {
-      el.style.margin = '8px 0';
+      el.style.margin = '0';
+      el.style.padding = '8px 0';
+      el.style.boxSizing = 'border-box';
       el.style.minHeight = '40px';
       el.style.textAlign = 'center';
     } else {
@@ -144,6 +146,21 @@ class MathWidget extends WidgetType {
     return el;
   }
 
+  coordsAt(dom: HTMLElement, _pos: number, side: number) {
+    if (this.isMultiLine) return null;
+
+    const box = dom.querySelector<HTMLElement>('.typst-inline-math') ?? dom;
+    const rect = box.getBoundingClientRect();
+    const x = side < 0 ? rect.left : rect.right;
+
+    return {
+      left: x,
+      right: x,
+      top: rect.top,
+      bottom: rect.bottom,
+    };
+  }
+
   ignoreEvent() {
     return false;
   }
@@ -182,13 +199,13 @@ function buildDecorations(
     const isMultiLine = startLine.number !== endLine.number || node.is_block;
 
     if (isMultiLine) {
-      // 🌟 修复核心：不再分离 Widget 和 Replace，而是告诉 CM6 整个替换区间就是一个 Block！
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
           widget: new MathWidget(node, true, api),
-          block: true, // <--- 这是消除穿透 Bug 的定海神针
+          block: true,
+          inclusive: false,
         })
       );
     } else {
@@ -205,176 +222,6 @@ function buildDecorations(
   }
 
   return builder.finish();
-}
-
-const cursorJumpFilter = EditorState.transactionFilter.of((tr) => {
-  if (!tr.selection || tr.docChanged || tr.isUserEvent('pointer')) return tr;
-
-  const oldHead = tr.startState.selection.main.head;
-  const newHead = tr.selection.main.head;
-  if (oldHead === newHead) return tr;
-
-  const nodes = tr.startState.field(typstNodesField, false) ?? [];
-
-  // 向上移动 (↑)
-  if (oldHead > newHead) {
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const node = nodes[i];
-      const startLine = tr.startState.doc.lineAt(node.from);
-      const endLine = tr.startState.doc.lineAt(node.to);
-      const isBlockLike = node.is_block || startLine.number !== endLine.number;
-      if (!isBlockLike) continue;
-      if (oldHead > node.to && newHead <= node.from) {
-        return [tr, { selection: { anchor: node.to } }];
-      }
-    }
-  }
-  else if (oldHead < newHead) {
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i];
-      const startLine = tr.startState.doc.lineAt(node.from);
-      const endLine = tr.startState.doc.lineAt(node.to);
-      const isBlockLike = node.is_block || startLine.number !== endLine.number;
-      if (!isBlockLike) continue;
-      if (oldHead < node.from && newHead >= node.to) {
-        return [tr, { selection: { anchor: node.from } }];
-      }
-    }
-  }
-  return tr;
-});
-
-type LineSpacing = {
-  line: HTMLElement;
-  gutters: HTMLElement[];
-  top: number;
-  bottom: number;
-};
-
-function measureInlineMathLineSpacing(view: EditorView): LineSpacing[] {
-  const lineSpacing = new Map<HTMLElement, LineSpacing>();
-  const lineElements = view.contentDOM.querySelectorAll<HTMLElement>('.cm-line');
-  const gutterTrack = new Map<HTMLElement, HTMLElement[]>();
-
-  const gutterWrappers = view.scrollDOM.querySelectorAll<HTMLElement>('.cm-gutter');
-  for (const gutter of gutterWrappers) {
-    const gutterElements = gutter.querySelectorAll<HTMLElement>('.cm-gutterElement');
-    gutterElements.forEach((element, index) => {
-      const line = lineElements[index];
-      if (!line) return;
-      const entries = gutterTrack.get(line) ?? [];
-      entries.push(element);
-      gutterTrack.set(line, entries);
-    });
-  }
-
-  for (const line of lineElements) {
-    lineSpacing.set(line, {
-      line,
-      gutters: gutterTrack.get(line) ?? [],
-      top: 0,
-      bottom: 0,
-    });
-  }
-
-  const inlineWidgets =
-    view.contentDOM.querySelectorAll<HTMLElement>('.cm-typst-math-wrapper[data-inline-math="true"]');
-
-  for (const widget of inlineWidgets) {
-    const line = widget.closest('.cm-line');
-    if (!(line instanceof HTMLElement)) continue;
-
-    const lineRect = line.getBoundingClientRect();
-    const widgetBox =
-      widget.querySelector<HTMLElement>('.typst-inline-math') ?? widget;
-    const widgetRect = widgetBox.getBoundingClientRect();
-    const currentStyle = window.getComputedStyle(line);
-    const currentTop = parseCssPixelValue(currentStyle.paddingTop, 0);
-    const currentBottom = parseCssPixelValue(currentStyle.paddingBottom, 0);
-
-    const spacing = lineSpacing.get(line) ?? { line, gutters: [], top: 0, bottom: 0 };
-    spacing.top = Math.max(
-      spacing.top,
-      currentTop + Math.max(0, lineRect.top - widgetRect.top)
-    );
-    spacing.bottom = Math.max(
-      spacing.bottom,
-      currentBottom + Math.max(0, widgetRect.bottom - lineRect.bottom)
-    );
-    lineSpacing.set(line, spacing);
-  }
-
-  return [...lineSpacing.values()];
-}
-
-function applyInlineMathLineSpacing(spacing: LineSpacing[]): boolean {
-  let changed = false;
-
-  for (const { line, gutters, top, bottom } of spacing) {
-    const nextTop = top > 0 ? `${Math.ceil(top)}px` : '';
-    const nextBottom = bottom > 0 ? `${Math.ceil(bottom)}px` : '';
-
-    if (line.style.paddingTop !== nextTop) {
-      line.style.paddingTop = nextTop;
-      changed = true;
-    }
-
-    if (line.style.paddingBottom !== nextBottom) {
-      line.style.paddingBottom = nextBottom;
-      changed = true;
-    }
-
-    for (const gutter of gutters) {
-      if (gutter.style.paddingTop !== nextTop) {
-        gutter.style.paddingTop = nextTop;
-        changed = true;
-      }
-
-      if (gutter.style.paddingBottom !== nextBottom) {
-        gutter.style.paddingBottom = nextBottom;
-        changed = true;
-      }
-    }
-  }
-
-  return changed;
-}
-
-function createInlineMathLayoutPlugin(): Extension {
-  return ViewPlugin.fromClass(
-    class {
-      private measureScheduled = false;
-
-      constructor(readonly view: EditorView) {
-        this.scheduleMeasure();
-      }
-
-      update(update: ViewUpdate) {
-        if (
-          update.docChanged ||
-          update.selectionSet ||
-          update.viewportChanged ||
-          update.geometryChanged
-        ) {
-          this.scheduleMeasure();
-        }
-      }
-
-      private scheduleMeasure() {
-        if (this.measureScheduled) return;
-        this.measureScheduled = true;
-        this.view.requestMeasure({
-          read: (view) => measureInlineMathLineSpacing(view),
-          write: (spacing) => {
-            this.measureScheduled = false;
-            if (applyInlineMathLineSpacing(spacing)) {
-              this.scheduleMeasure();
-            }
-          },
-        });
-      }
-    }
-  );
 }
 
 function createParseScheduler(api: TypstParseAPI): Extension {
@@ -425,8 +272,6 @@ export function typstRichMath(api: TypstParseAPI): Extension {
   return [
     typstNodesField,
     mathDecorationsField,
-    cursorJumpFilter,
-    createInlineMathLayoutPlugin(),
     createParseScheduler(api),
   ];
 }
