@@ -558,6 +558,67 @@ test('computeDocChangedNodes safely degrades non-dollar-delimited hypothetical n
     'non-dollar-delimited node must be dropped (safe degradation, shows raw text)');
 });
 
+// ─── common editing operations: semantic stability ────────────────────────────
+// These tests verify that preview/edit switching remains stable across the
+// typical editing operations called out in the acceptance criteria: cursor
+// movement in/out, character insertion, character deletion, and selection
+// changes.  All cases use shouldKeepEditingIsland + computeDocChangedNodes,
+// the two functions that together implement the state-machine transition.
+
+// Cursor movement: step-by-step traversal across a node's boundaries.
+test('shouldKeepEditingIsland stable as cursor moves through node from left to right', () => {
+  const node = mathNode({ from: 5, to: 10 });
+  // One step before the node → outside
+  assert.equal(shouldKeepEditingIsland(node, selection(4)), false);
+  // Exactly on start boundary → inside (start edge)
+  assert.equal(shouldKeepEditingIsland(node, selection(5)), true);
+  // Interior positions → inside
+  assert.equal(shouldKeepEditingIsland(node, selection(6)), true);
+  assert.equal(shouldKeepEditingIsland(node, selection(9)), true);
+  // Exactly on end boundary → inside (end edge)
+  assert.equal(shouldKeepEditingIsland(node, selection(10)), true);
+  // One step after the node → outside
+  assert.equal(shouldKeepEditingIsland(node, selection(11)), false);
+});
+
+// Character insertion inside the node: node grows, cursor stays inside.
+test('computeDocChangedNodes keeps island stable when character inserted inside', () => {
+  const doc = Text.of(['text $x$ end']);
+  const nodes = [mathNode({ from: 5, to: 8, source: '$x$' })];
+  // Insert 'y' after x, before closing $
+  const changes = ChangeSet.of([{ from: 7, to: 7, insert: 'y' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 1, 'node survives interior insert');
+  assert.equal(result[0].source, '$xy$');
+});
+
+// Character deletion inside the node: node shrinks, cursor stays inside.
+test('computeDocChangedNodes keeps island stable when character deleted inside', () => {
+  const doc = Text.of(['text $xy$ end']);
+  const nodes = [mathNode({ from: 5, to: 9, source: '$xy$' })];
+  // Delete 'y'
+  const changes = ChangeSet.of([{ from: 7, to: 8, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 1, 'node survives interior delete');
+  assert.equal(result[0].source, '$x$');
+});
+
+// Selection changes: expanding/shrinking selection across node keeps island.
+test('shouldKeepEditingIsland stable across selection changes spanning node', () => {
+  const node = mathNode({ from: 5, to: 10 });
+  // Selection fully inside node
+  assert.equal(shouldKeepEditingIsland(node, selection(6, 9)), true);
+  // Selection partially overlapping (from outside left)
+  assert.equal(shouldKeepEditingIsland(node, selection(3, 8)), true);
+  // Selection partially overlapping (to outside right)
+  assert.equal(shouldKeepEditingIsland(node, selection(7, 12)), true);
+  // Selection fully covers node — still touches, island kept
+  assert.equal(shouldKeepEditingIsland(node, selection(3, 13)), true);
+  // Selection entirely outside — island released
+  assert.equal(shouldKeepEditingIsland(node, selection(1, 4)), false);
+  assert.equal(shouldKeepEditingIsland(node, selection(11, 15)), false);
+});
+
 // Cross-language hash parity: these expected values are verified against the Rust
 // hash_snippet implementation in src-tauri/src/main.rs (see its #[test] module).
 test('hashString produces FNV-1a 32-bit values matching Rust hash_snippet', () => {
