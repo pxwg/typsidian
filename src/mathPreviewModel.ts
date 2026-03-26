@@ -243,6 +243,13 @@ export function mergeShellNodes(
   };
 }
 
+// A mapped node source is valid only if both delimiters survived the edit.
+// Typst math always uses `$` on both ends, so a source that lost either
+// delimiter is no longer renderable and must not be shown as a stale widget.
+export function isMathNodeSourceValid(source: string): boolean {
+  return source.length >= 2 && source.startsWith('$') && source.endsWith('$');
+}
+
 export function mapMathNodesThroughChanges(
   nodes: readonly MathNode[],
   changes: ChangeDesc,

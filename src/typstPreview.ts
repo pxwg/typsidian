@@ -18,6 +18,7 @@ import {
   collectSelectionRevealNodeIds,
   DocRevision,
   findMathNodeBySelection,
+  isMathNodeSourceValid,
   mapMathNodesThroughChanges,
   MathNode,
   MathArchivedEntry,
@@ -466,12 +467,22 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
       // setParsedNodesEffect, eliminating the semantic divergence caused by the old
       // dollar-sign scanner (wrong boundaries for long formulas, one-sided delimiter
       // edits, and non-math dollar signs in plain text).
-      const mappedNodes = mapMathNodesThroughChanges(
+      const allMappedNodes = mapMathNodesThroughChanges(
         value.nodes,
         tr.changes,
         tr.state.doc,
         docRevision
       );
+      // Drop non-editing nodes whose boundary delimiters were corrupted by the
+      // edit.  A node with an invalid source (missing opening or closing `$`)
+      // must not be decorated: showing stale rendered HTML over text that is no
+      // longer a math expression is the wrong-preview the task is eliminating.
+      // Editing-island nodes are excluded because they already show raw text.
+      const mappedNodes = allMappedNodes.filter((node) => {
+        const currentViewState = value.viewStates.get(node.id);
+        if (currentViewState?.kind === 'editing-island') return true;
+        return isMathNodeSourceValid(node.source);
+      });
       const nextViewStates = new Map<string, MathNodeViewState>();
 
       for (const node of mappedNodes) {

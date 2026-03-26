@@ -5,6 +5,7 @@ import {
   collectChangedRegions,
   collectSelectionRevealNodeIds,
   findMathNodeBySelection,
+  isMathNodeSourceValid,
   mapMathNodesThroughChanges,
   mergeShellNodes,
   reconcileMathNodes,
@@ -379,4 +380,77 @@ test('mapMathNodesThroughChanges keeps editing node intact when content is chang
   assert.equal(mapped[0].from, 3);
   assert.equal(mapped[0].to, 7);  // 'yz' is 2 chars vs 1, so to shifts by 1
   assert.equal(mapped[0].source, '$yz$');
+});
+
+// ─── isMathNodeSourceValid: boundary-delete safety guard ─────────────────────
+// These tests cover the guard that prevents stale rendered HTML from being
+// shown after a delimiter-breaking edit (e.g. `$x$` → `x$` or `$x$` → `$x`).
+// The docChanged branch in mathPreviewStateField.update uses this check to drop
+// mapped nodes whose source no longer has valid delimiters, so raw text shows
+// immediately rather than a stale widget during the Rust AST debounce window.
+
+test('isMathNodeSourceValid accepts well-formed inline math', () => {
+  assert.equal(isMathNodeSourceValid('$x$'), true);
+  assert.equal(isMathNodeSourceValid('$x + y$'), true);
+});
+
+test('isMathNodeSourceValid accepts well-formed block math', () => {
+  assert.equal(isMathNodeSourceValid('$ x + y $'), true);
+});
+
+test('isMathNodeSourceValid rejects source missing opening delimiter', () => {
+  // Simulates `$x$` → `x$` — opening $ was deleted.
+  assert.equal(isMathNodeSourceValid('x$'), false);
+});
+
+test('isMathNodeSourceValid rejects source missing closing delimiter', () => {
+  // Simulates `$x$` → `$x` — closing $ was deleted.
+  assert.equal(isMathNodeSourceValid('$x'), false);
+});
+
+test('isMathNodeSourceValid rejects empty string', () => {
+  assert.equal(isMathNodeSourceValid(''), false);
+});
+
+test('isMathNodeSourceValid rejects single-char source', () => {
+  assert.equal(isMathNodeSourceValid('$'), false);
+});
+
+// ─── docChanged boundary-delete: combined mapping + validity filter ───────────
+// Verify that the mapping + isMathNodeSourceValid filter used in the docChanged
+// branch correctly drops nodes when a boundary delimiter is removed.
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: opening delimiter delete', () => {
+  // `$x$` with the opening `$` at position 0 deleted → doc becomes `x$`
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, to: 1, insert: '' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  // The mapper keeps the mapped node (from/to are remapped), but the source is invalid.
+  assert.equal(mapped.length, 1, 'mapper emits the node');
+  assert.equal(isMathNodeSourceValid(mapped[0].source), false,
+    'source must be flagged invalid so the docChanged branch drops it');
+});
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: closing delimiter delete', () => {
+  // `$x$` with the closing `$` at position 2 deleted → doc becomes `$x`
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 2, to: 3, insert: '' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1, 'mapper emits the node');
+  assert.equal(isMathNodeSourceValid(mapped[0].source), false,
+    'source must be flagged invalid so the docChanged branch drops it');
+});
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: interior edit stays valid', () => {
+  // `$x$` with `x` replaced by `y` — both delimiters intact, node must survive.
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 1, to: 2, insert: 'y' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1);
+  assert.equal(isMathNodeSourceValid(mapped[0].source), true,
+    'interior edit must not invalidate the node');
+  assert.equal(mapped[0].source, '$y$');
 });
