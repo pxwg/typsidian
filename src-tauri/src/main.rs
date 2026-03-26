@@ -1,0 +1,85 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::Serialize;
+use typst_syntax::{parse, LinkedNode, SyntaxKind};
+
+#[derive(Serialize)]
+struct AstNode {
+    id: String,
+    #[serde(rename = "type")]
+    node_type: String,
+    from: usize,
+    to: usize,
+    snippet: String,
+    is_block: bool,
+}
+
+fn byte_to_utf16_offset(source: &str, byte_offset: usize) -> usize {
+    source[..byte_offset].encode_utf16().count()
+}
+
+// 【核心鲁棒性增强】：精准判定 Typst 的 Block Math
+fn detect_is_block(snippet: &str) -> bool {
+    // 1. 包含换行符，必定是 Block
+    if snippet.contains('\n') {
+        return true;
+    }
+
+    // 2. 剥去首尾的 '$' 符号，检查内部的空格
+    if snippet.len() >= 2 && snippet.starts_with('$') && snippet.ends_with('$') {
+        let inner = &snippet[1..snippet.len() - 1];
+        // Typst 官方规范：公式内部首尾都有空白字符（空格、Tab等），即为 Block
+        if inner.starts_with(char::is_whitespace) && inner.ends_with(char::is_whitespace) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn extract_equations(node: &LinkedNode, source: &str, out: &mut Vec<AstNode>) {
+    if node.kind() == SyntaxKind::Equation {
+        let start_byte = node.offset();
+        let end_byte = start_byte + node.len();
+
+        if start_byte <= end_byte && end_byte <= source.len() {
+            let snippet = source[start_byte..end_byte].to_string();
+            // 调用我们极其鲁棒的探测函数
+            let is_block = detect_is_block(&snippet);
+
+            out.push(AstNode {
+                id: format!("eq:{}:{}", start_byte, end_byte),
+                node_type: "equation".to_string(),
+                from: byte_to_utf16_offset(source, start_byte),
+                to: byte_to_utf16_offset(source, end_byte),
+                snippet: snippet.clone(),
+                is_block,
+            });
+        }
+        return; // 找到公式即返回，不再深入解析内部
+    }
+
+    for child in node.children() {
+        extract_equations(&child, source, out);
+    }
+}
+
+#[tauri::command]
+fn parse_typst_ast(source: String) -> Vec<AstNode> {
+    let syntax = parse(&source);
+    let root = LinkedNode::new(&syntax);
+
+    let mut nodes = Vec::new();
+    extract_equations(&root, &source, &mut nodes);
+
+    // 严密排序，保护前端不崩溃
+    nodes.sort_by_key(|n| n.from);
+    nodes
+}
+
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![parse_typst_ast])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
