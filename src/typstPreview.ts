@@ -580,6 +580,7 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           renderRecords.set(node.id, {
             nodeId: node.id,
             sourceHash: node.contentHash,
+            contextHash: update.ticket.contextHash,
             html: update.html,
           });
           viewStates.set(node.id, getCollapsedViewState(node));
@@ -814,7 +815,7 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
           if (previewState.viewStates.get(node.id)?.kind === 'editing-island') continue;
 
           const renderRecord = previewState.renderRecords.get(node.id);
-          if (renderRecord?.sourceHash === node.contentHash) continue;
+          if (renderRecord?.sourceHash === node.contentHash && renderRecord?.contextHash === contextHash) continue;
 
           const ticket: RenderTicket = {
             nodeId: node.id,

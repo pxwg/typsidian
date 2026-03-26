@@ -33,6 +33,7 @@ export type MathNodeViewState =
 export interface MathRenderRecord {
   nodeId: MathNodeId;
   sourceHash: string;
+  contextHash: string;
   html: string;
   metrics?: { baselineShiftEm?: number; widthEm?: number; heightEm?: number };
 }
