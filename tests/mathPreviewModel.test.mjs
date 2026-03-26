@@ -226,9 +226,29 @@ test('shouldKeepEditingIsland keeps island at end boundary with end bias', () =>
   assert.equal(shouldKeepEditingIsland(node, selection(10), 'end'), true);
 });
 
-test('shouldKeepEditingIsland releases island at boundary without matching bias', () => {
+// Unified boundary semantics: bias no longer gates exit at boundary positions.
+test('shouldKeepEditingIsland keeps island at start boundary regardless of bias', () => {
   const node = mathNode({ from: 5, to: 10 });
-  assert.equal(shouldKeepEditingIsland(node, selection(5), 'end'), false);
+  assert.equal(shouldKeepEditingIsland(node, selection(5), 'end'), true);
+  assert.equal(shouldKeepEditingIsland(node, selection(5), 'start'), true);
+  assert.equal(shouldKeepEditingIsland(node, selection(5)), true);
+});
+
+test('shouldKeepEditingIsland keeps island at end boundary regardless of bias', () => {
+  const node = mathNode({ from: 5, to: 10 });
+  assert.equal(shouldKeepEditingIsland(node, selection(10), 'start'), true);
+  assert.equal(shouldKeepEditingIsland(node, selection(10), 'end'), true);
+  assert.equal(shouldKeepEditingIsland(node, selection(10)), true);
+});
+
+test('shouldKeepEditingIsland releases island for caret just before start boundary', () => {
+  const node = mathNode({ from: 5, to: 10 });
+  assert.equal(shouldKeepEditingIsland(node, selection(4)), false);
+});
+
+test('shouldKeepEditingIsland releases island for caret just after end boundary', () => {
+  const node = mathNode({ from: 5, to: 10 });
+  assert.equal(shouldKeepEditingIsland(node, selection(11)), false);
 });
 
 test('shouldKeepEditingIsland keeps island for partial overlapping selection', () => {
