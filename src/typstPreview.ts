@@ -796,9 +796,10 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
   return ViewPlugin.fromClass(
     class {
       private pending = new Map<string, string>();
+      private timer: number | null = null;
 
       constructor(readonly view: EditorView) {
-        this.scheduleRender();
+        this.requestRender();
       }
 
       update(update: ViewUpdate) {
@@ -810,12 +811,28 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
           update.startState.field(mathPreviewStateField) !==
             update.state.field(mathPreviewStateField)
         ) {
-          this.scheduleRender();
+          this.requestRender();
         }
       }
 
       destroy() {
+        if (this.timer != null) {
+          window.clearTimeout(this.timer);
+        }
         this.pending.clear();
+      }
+
+      private requestRender() {
+        if (this.timer != null) {
+          return;
+        }
+
+        // Run outside CodeMirror's active update cycle because this path may dispatch effects.
+        this.timer = window.setTimeout(() => {
+          this.timer = null;
+          if (!this.view.dom.isConnected) return;
+          this.scheduleRender();
+        }, 0);
       }
 
       private scheduleRender() {
