@@ -1,0 +1,12 @@
+{
+  "command": "tinymist",
+  "args": [
+    "lsp"
+  ],
+  "env": {},
+  "rootPath": ".",
+  "documentPath": "main.typ",
+  "languageId": "typst",
+  "initializationOptions": {},
+  "settings": {}
+}
