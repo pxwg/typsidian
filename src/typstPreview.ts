@@ -30,6 +30,8 @@ import {
   RenderTicket,
   restoreArchivedEntry,
   selectionTouchesNode,
+  tokenizeTypstMath,
+  MathTokenType,
   TypstAstNode,
 } from './mathPreviewModel';
 
@@ -1493,15 +1495,34 @@ function createDollarAutoPairKeymap(): Extension {
   ]);
 }
 
-// Build mark decorations for all math source ranges that are currently
-// visible as editable text (editing-island or selection-reveal mode).
-// These marks apply the `cm-typst-math-source` class, giving the raw
-// $...$ source an Obsidian-inspired italic monospace appearance and
-// ensuring consistent styling across the entire page.
+// Module-level Decoration.mark instances for each math token type.
+// Reusing these objects avoids allocations on every decoration rebuild.
+const mathSourceMarkBase = Decoration.mark({ class: 'cm-typst-math-source' });
+const mathSourceTokenMarks: Record<MathTokenType, Decoration> = {
+  delimiter: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-delimiter' }),
+  ident: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-ident' }),
+  number: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-number' }),
+  operator: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-operator' }),
+  accent: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-accent' }),
+  bracket: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-bracket' }),
+  hash: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-hash' }),
+  string: Decoration.mark({ class: 'cm-typst-math-source cm-typst-math-string' }),
+};
+
+// Build token-level mark decorations for all math source ranges that are
+// currently visible as editable text (editing-island or selection-reveal).
+//
+// Uses a StateField so decorations cover the *entire document*, not just the
+// visible viewport, giving consistent syntax highlighting page-wide.
+//
+// Each math node's source is tokenized with `tokenizeTypstMath`, and each
+// token receives both the base `cm-typst-math-source` class (italic monospace
+// font) and a token-specific class (e.g. `cm-typst-math-ident`, `…-number`).
+// Character gaps between tokens also receive the base class, so the full
+// $...$ range is styled uniformly.
 function buildMathSourceHighlightDecorations(state: EditorState): DecorationSet {
   const previewState = state.field(mathPreviewStateField);
   const builder = new RangeSetBuilder<Decoration>();
-  const mathSourceMark = Decoration.mark({ class: 'cm-typst-math-source' });
 
   for (const node of previewState.nodes) {
     if (node.to > state.doc.length) continue;
@@ -1513,7 +1534,24 @@ function buildMathSourceHighlightDecorations(state: EditorState): DecorationSet 
 
     if (!isSourceVisible) continue;
 
-    builder.add(node.from, node.to, mathSourceMark);
+    // Tokenize and emit non-overlapping marks covering the entire node range.
+    const source = state.doc.sliceString(node.from, node.to);
+    const tokens = tokenizeTypstMath(source, node.from);
+    let lastPos = node.from;
+
+    for (const token of tokens) {
+      if (token.from > lastPos) {
+        // Gap (whitespace / unrecognized chars): apply base font class only.
+        builder.add(lastPos, token.from, mathSourceMarkBase);
+      }
+      builder.add(token.from, token.to, mathSourceTokenMarks[token.type]);
+      lastPos = token.to;
+    }
+
+    // Trailing gap after last token.
+    if (lastPos < node.to) {
+      builder.add(lastPos, node.to, mathSourceMarkBase);
+    }
   }
 
   return builder.finish();

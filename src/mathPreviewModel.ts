@@ -394,6 +394,146 @@ export function collectSelectionRevealNodeIds(
   return revealedNodeIds;
 }
 
+// --- Typst math tokenizer ---
+
+export type MathTokenType =
+  | 'delimiter'
+  | 'ident'
+  | 'number'
+  | 'operator'
+  | 'accent'
+  | 'bracket'
+  | 'hash'
+  | 'string';
+
+export interface MathToken {
+  from: number; // absolute document position
+  to: number;
+  type: MathTokenType;
+}
+
+/**
+ * Tokenizes Typst math source for syntax highlighting.
+ *
+ * `source` is the raw text of a math node (including the `$` delimiters).
+ * `offset` is the document position of `source[0]`.
+ * Returns tokens in ascending order of `from`, covering only identifiable
+ * syntax categories. Whitespace and unrecognized characters are left as gaps.
+ */
+export function tokenizeTypstMath(source: string, offset: number): MathToken[] {
+  const tokens: MathToken[] = [];
+  let i = 0;
+
+  while (i < source.length) {
+    const ch = source[i];
+
+    // Dollar sign delimiter
+    if (ch === '$') {
+      tokens.push({ from: offset + i, to: offset + i + 1, type: 'delimiter' });
+      i += 1;
+      continue;
+    }
+
+    // Hash command: #ident or bare #
+    if (ch === '#') {
+      let j = i + 1;
+      while (j < source.length && /[a-zA-Z0-9\-_]/.test(source[j])) j++;
+      tokens.push({ from: offset + i, to: offset + j, type: 'hash' });
+      i = j;
+      continue;
+    }
+
+    // String literal
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < source.length && source[j] !== '"') {
+        if (source[j] === '\\') j++;
+        j++;
+      }
+      if (j < source.length) j++; // consume closing quote
+      tokens.push({ from: offset + i, to: offset + j, type: 'string' });
+      i = j;
+      continue;
+    }
+
+    // Subscript / superscript markers
+    if (ch === '_' || ch === '^') {
+      tokens.push({ from: offset + i, to: offset + i + 1, type: 'accent' });
+      i += 1;
+      continue;
+    }
+
+    // Brackets
+    if (ch === '(' || ch === ')' || ch === '[' || ch === ']' || ch === '{' || ch === '}') {
+      tokens.push({ from: offset + i, to: offset + i + 1, type: 'bracket' });
+      i += 1;
+      continue;
+    }
+
+    // Numbers (integer or decimal)
+    if (ch >= '0' && ch <= '9') {
+      let j = i + 1;
+      while (j < source.length && source[j] >= '0' && source[j] <= '9') j++;
+      // Optional decimal part
+      if (
+        j < source.length &&
+        source[j] === '.' &&
+        j + 1 < source.length &&
+        source[j + 1] >= '0' &&
+        source[j + 1] <= '9'
+      ) {
+        j++;
+        while (j < source.length && source[j] >= '0' && source[j] <= '9') j++;
+      }
+      tokens.push({ from: offset + i, to: offset + j, type: 'number' });
+      i = j;
+      continue;
+    }
+
+    // Identifiers (ASCII letters only; Typst uses words like `alpha`, `sum`)
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+      let j = i + 1;
+      while (
+        j < source.length &&
+        ((source[j] >= 'a' && source[j] <= 'z') ||
+          (source[j] >= 'A' && source[j] <= 'Z') ||
+          (source[j] >= '0' && source[j] <= '9'))
+      )
+        j++;
+      tokens.push({ from: offset + i, to: offset + j, type: 'ident' });
+      i = j;
+      continue;
+    }
+
+    // Operators (try multi-char first)
+    if ('+-*/%=<>!:;,.&|~\\'.includes(ch)) {
+      let j = i + 1;
+      if (j < source.length) {
+        const two = source.slice(i, i + 2);
+        if (
+          two === '->' ||
+          two === '<-' ||
+          two === '!=' ||
+          two === '<=' ||
+          two === '>=' ||
+          two === ':=' ||
+          two === '..'
+        ) {
+          j = i + 2;
+        }
+      }
+      tokens.push({ from: offset + i, to: offset + j, type: 'operator' });
+      i = j;
+      continue;
+    }
+
+    // Whitespace and other characters: skip (left as styling gap)
+    i += 1;
+  }
+
+  return tokens;
+}
+
 // --- Dollar auto-pair computation ---
 
 export interface DollarPairChange {
