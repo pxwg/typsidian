@@ -4,6 +4,7 @@ import { ChangeSet, Text } from '@codemirror/state';
 import {
   collectChangedRegions,
   collectSelectionRevealNodeIds,
+  computeDocChangedNodes,
   findMathNodeBySelection,
   isMathNodeSourceValid,
   mapMathNodesThroughChanges,
@@ -453,4 +454,52 @@ test('mapMathNodesThroughChanges + isMathNodeSourceValid: interior edit stays va
   assert.equal(isMathNodeSourceValid(mapped[0].source), true,
     'interior edit must not invalidate the node');
   assert.equal(mapped[0].source, '$y$');
+});
+
+// ─── computeDocChangedNodes: docChanged branch integration ────────────────────
+// These tests exercise the pure function that mathPreviewStateField.update uses
+// for the docChanged branch.  In particular they cover the editing-island
+// regression: previously the branch kept nodes with invalid source when their
+// prior view state was `editing-island`, which allowed transitionEditingIsland
+// to collapse them to `collapsed-preview` and render stale HTML over text like
+// `x$` or `$x` during the Rust AST debounce window.
+
+test('computeDocChangedNodes drops node when opening delimiter is deleted', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, to: 1, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0);
+});
+
+test('computeDocChangedNodes drops node when closing delimiter is deleted', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 2, to: 3, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0);
+});
+
+test('computeDocChangedNodes keeps node with valid source after interior edit', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 1, to: 2, insert: 'y' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].source, '$y$');
+});
+
+test('computeDocChangedNodes drops node unconditionally — no editing-island exemption', () => {
+  // Regression: the old docChanged branch kept editing-island nodes even when
+  // their source lost a delimiter, letting transitionEditingIsland later
+  // collapse them to a stale collapsed-preview widget.
+  // computeDocChangedNodes must drop any node with invalid source regardless
+  // of what view state it previously had.
+  const doc = Text.of(['text $x$ more']);
+  const nodes = [mathNode({ id: 'math:1', from: 5, to: 8, source: '$x$' })];
+  // Delete the opening $ — node was in editing-island state while the user typed.
+  const changes = ChangeSet.of([{ from: 5, to: 6, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0,
+    'editing-island node with corrupted source must be dropped unconditionally');
 });
