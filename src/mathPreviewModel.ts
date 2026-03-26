@@ -337,3 +337,126 @@ export function restoreArchivedEntry(
 ): MathArchivedEntry | undefined {
   return archivedEntries.get(node.contentHash);
 }
+
+export function selectionFullyCoversNode(
+  node: MathNode,
+  selection: MathSelectionSnapshot
+): boolean {
+  return !selection.empty && selection.from <= node.from && selection.to >= node.to;
+}
+
+export function selectionPartiallyOverlapsNode(
+  node: MathNode,
+  selection: MathSelectionSnapshot
+): boolean {
+  if (selection.empty) return false;
+  const overlaps = selection.from < node.to && selection.to > node.from;
+  return overlaps && !selectionFullyCoversNode(node, selection) && !selectionWithinNode(node, selection.from, selection.to);
+}
+
+export function collectSelectionRevealNodeIds(
+  nodes: readonly MathNode[],
+  selection: MathSelectionSnapshot | readonly MathSelectionRangeSnapshot[],
+  editingNodeId: string | null
+): Set<string> {
+  const selectionRanges = Array.isArray(selection) ? selection : [selection];
+  const revealedNodeIds = new Set<string>();
+
+  for (const selectionRange of selectionRanges) {
+    for (const node of nodes) {
+      if (node.id === editingNodeId) continue;
+
+      if (
+        selectionRange.empty &&
+        selectionRange.from >= node.from &&
+        selectionRange.from <= node.to
+      ) {
+        revealedNodeIds.add(node.id);
+        continue;
+      }
+
+      if (selectionPartiallyOverlapsNode(node, selectionRange)) {
+        revealedNodeIds.add(node.id);
+        continue;
+      }
+
+      if (
+        !selectionRange.empty &&
+        selectionRange.from >= node.from &&
+        selectionRange.to <= node.to &&
+        !selectionFullyCoversNode(node, selectionRange)
+      ) {
+        revealedNodeIds.add(node.id);
+      }
+    }
+  }
+
+  return revealedNodeIds;
+}
+
+// --- Dollar auto-pair computation ---
+
+export interface DollarPairChange {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+export interface DollarAutoPairResult {
+  /** Document changes to apply, sorted by from, non-overlapping. */
+  changes: DollarPairChange[];
+  /** New selection ranges in post-change document coordinates. */
+  selectionRanges: Array<{ anchor: number; head: number }>;
+}
+
+/**
+ * Computes document changes and post-change selection positions for `$` auto-pairing.
+ *
+ * For each empty cursor:
+ *   - If the next character is already `$`, skip over it (no document change).
+ *   - Otherwise insert `$$` and place the cursor between the two delimiters.
+ *
+ * For each non-empty selection: wrap the selected text with `$...$` and keep the
+ * content selected.
+ *
+ * All selection positions in the result are in post-change document coordinates,
+ * accounting for character offsets introduced by earlier ranges in the same pass.
+ */
+export function computeDollarAutoPairEdits(
+  doc: Text,
+  ranges: readonly { from: number; to: number; empty: boolean }[]
+): DollarAutoPairResult {
+  const changes: DollarPairChange[] = [];
+  const selectionRanges: Array<{ anchor: number; head: number }> = [];
+  // Accumulated insertion offset from all earlier ranges so that each
+  // subsequent range's post-change position is computed correctly.
+  let offset = 0;
+
+  for (const range of ranges) {
+    if (range.empty) {
+      const nextChar =
+        range.from < doc.length ? doc.sliceString(range.from, range.from + 1) : '';
+      if (nextChar === '$') {
+        // Skip over the existing closing delimiter — no document change.
+        const pos = range.from + offset + 1;
+        selectionRanges.push({ anchor: pos, head: pos });
+      } else {
+        changes.push({ from: range.from, to: range.from, insert: '$$' });
+        const pos = range.from + offset + 1;
+        selectionRanges.push({ anchor: pos, head: pos });
+        offset += 2;
+      }
+    } else {
+      const selLen = range.to - range.from;
+      const selected = doc.sliceString(range.from, range.to);
+      changes.push({ from: range.from, to: range.to, insert: `$${selected}$` });
+      selectionRanges.push({
+        anchor: range.from + offset + 1,
+        head: range.from + offset + 1 + selLen,
+      });
+      offset += 2;
+    }
+  }
+
+  return { changes, selectionRanges };
+}

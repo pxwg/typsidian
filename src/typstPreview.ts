@@ -18,6 +18,8 @@ import {
   Transaction,
 } from '@codemirror/state';
 import {
+  collectSelectionRevealNodeIds,
+  computeDollarAutoPairEdits,
   computeDocChangedNodes,
   DocRevision,
   MathNode,
@@ -1452,7 +1454,9 @@ function createMathInteractionHandlers(): Extension {
 
 // Auto-pair `$` delimiter: inserts `$$` and places the cursor between them.
 // Wraps an existing selection with `$...$` if one is active.
+// Skips over an existing `$` if the cursor is immediately before one.
 // Suppressed inside math editing islands and during IME composition.
+// Multi-cursor aware: each range's post-change position accounts for prior insertions.
 function createDollarAutoPairKeymap(): Extension {
   return keymap.of([
     {
@@ -1471,28 +1475,17 @@ function createDollarAutoPairKeymap(): Extension {
           return false;
         }
 
-        const { ranges } = state.selection;
-        const changes: { from: number; to: number; insert: string }[] = [];
-        const newRanges: ReturnType<typeof EditorSelection.cursor>[] = [];
-
-        for (const range of ranges) {
-          if (range.empty) {
-            // Insert $$ and place cursor between them.
-            changes.push({ from: range.from, to: range.to, insert: '$$' });
-            newRanges.push(EditorSelection.cursor(range.from + 1));
-          } else {
-            // Wrap the selection with $...$, keeping content selected.
-            const selected = state.sliceDoc(range.from, range.to);
-            changes.push({ from: range.from, to: range.to, insert: `$${selected}$` });
-            newRanges.push(
-              EditorSelection.range(range.from + 1, range.from + 1 + selected.length)
-            );
-          }
-        }
+        const result = computeDollarAutoPairEdits(state.doc, state.selection.ranges);
 
         view.dispatch({
-          changes,
-          selection: EditorSelection.create(newRanges),
+          changes: result.changes,
+          selection: EditorSelection.create(
+            result.selectionRanges.map((sr) =>
+              sr.anchor === sr.head
+                ? EditorSelection.cursor(sr.anchor)
+                : EditorSelection.range(sr.anchor, sr.head)
+            )
+          ),
         });
         return true;
       },
