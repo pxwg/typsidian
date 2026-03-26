@@ -5,6 +5,7 @@ import {
   collectChangedRegions,
   collectSelectionRevealNodeIds,
   findMathNodeBySelection,
+  hashString,
   mapMathNodesThroughChanges,
   mergeShellNodes,
   reconcileMathNodes,
@@ -291,4 +292,18 @@ test('restoreArchivedEntry finds prior render state by content hash', () => {
     ],
   ]);
   assert.equal(restoreArchivedEntry(archived, node)?.renderRecord?.html, '<span>x</span>');
+});
+
+// Cross-language hash parity: these expected values are verified against the Rust
+// hash_snippet implementation in src-tauri/src/main.rs (see its #[test] module).
+test('hashString produces FNV-1a 32-bit values matching Rust hash_snippet', () => {
+  assert.equal(hashString('$x$'), 'e028466f');
+  assert.equal(hashString('$ x $'), 'bd6ab47');
+  assert.equal(hashString('$\\alpha + \\beta$'), '6d3cad74');
+  assert.equal(hashString(''), '811c9dc5');
+});
+
+test('scanMathShellNodes content_hash uses same algorithm as hashString', () => {
+  const shells = scanMathShellNodes('$x$', [{ from: 0, to: 3 }]);
+  assert.equal(shells[0].content_hash, hashString('$x$'));
 });
