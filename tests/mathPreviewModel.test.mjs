@@ -4,8 +4,10 @@ import { ChangeSet, Text } from '@codemirror/state';
 import {
   collectChangedRegions,
   collectSelectionRevealNodeIds,
+  computeDocChangedNodes,
   findMathNodeBySelection,
   hashString,
+  isMathNodeSourceValid,
   mapMathNodesThroughChanges,
   mergeShellNodes,
   reconcileMathNodes,
@@ -292,6 +294,248 @@ test('restoreArchivedEntry finds prior render state by content hash', () => {
     ],
   ]);
   assert.equal(restoreArchivedEntry(archived, node)?.renderRecord?.html, '<span>x</span>');
+});
+
+// ─── scanMathShellNodes known-failure cases ───────────────────────────────────
+// These tests document why scanMathShellNodes is NOT used as the primary node
+// source in the docChanged hot path: it produces incorrect nodes for several
+// valid Typst scenarios.
+
+test('scanMathShellNodes misses long formula when closing delimiter is outside window', () => {
+  // Formula spanning 72 chars — more than the 64-char heuristic window.
+  const longContent = 'x'.repeat(70);
+  const longFormula = `$${longContent}$`;
+  // Narrow window that only contains the opening $ but not the closing one.
+  const narrowRegion = [{ from: 0, to: 64 }];
+  const shells = scanMathShellNodes(longFormula, narrowRegion);
+  // Produces an unclosed "shell-open" rather than a valid equation node.
+  assert.equal(shells.length, 1);
+  assert.ok(
+    shells[0].range_id.startsWith('shell-open:'),
+    'expected shell-open for out-of-window closing delimiter'
+  );
+});
+
+test('scanMathShellNodes incorrectly pairs non-math dollar signs as math', () => {
+  // Two dollar signs used as currency markers, not Typst math.
+  const source = 'Price: $100 and $200 total';
+  const regions = [{ from: 0, to: source.length }];
+  const shells = scanMathShellNodes(source, regions);
+  // Greedily pairs the first and second $ — this is wrong; neither is math.
+  assert.equal(shells.length, 1);
+  assert.equal(shells[0].snippet, '$100 and $');
+});
+
+test('scanMathShellNodes creates unclosed node when only opening delimiter is in window', () => {
+  const suffix = 'y'.repeat(70);
+  const source = `start $formula + ${suffix}$ end`;
+  // Window around a single-sided edit — only the opening $ is in scope.
+  const regions = [{ from: 0, to: 20 }];
+  const shells = scanMathShellNodes(source, regions);
+  // Results in a shell-open node with wrong extent.
+  assert.ok(
+    shells.every((s) => s.range_id.startsWith('shell-open:')),
+    'expected only unclosed shell nodes for one-sided window'
+  );
+});
+
+// ─── mapMathNodesThroughChanges: correct behaviour for the same scenarios ─────
+// These tests verify that remapping existing nodes through document changes
+// (the replacement strategy) handles all cases cleanly.
+
+test('mapMathNodesThroughChanges preserves long formula after interior edit', () => {
+  const longContent = 'x'.repeat(70);
+  const source = `prefix $${longContent}$ suffix`;
+  const doc = Text.of([source]);
+  const nodeFrom = 7; // position of opening $
+  const nodeTo = nodeFrom + 1 + 70 + 1; // $ + content + $
+  const nodes = [
+    mathNode({ from: nodeFrom, to: nodeTo, source: `$${longContent}$`, contentHash: 'long' }),
+  ];
+  // Edit a character inside the formula.
+  const changes = ChangeSet.of([{ from: nodeFrom + 5, to: nodeFrom + 6, insert: 'z' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1, 'long-formula node must survive remapping');
+  assert.ok(mapped[0].source.startsWith('$'), 'remapped source preserves opening delimiter');
+  assert.ok(mapped[0].source.endsWith('$'), 'remapped source preserves closing delimiter');
+});
+
+test('mapMathNodesThroughChanges shifts node correctly after insert before opening delimiter', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, insert: 'prefix ' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0].from, 7);
+  assert.equal(mapped[0].to, 10);
+  assert.equal(mapped[0].source, '$x$');
+});
+
+test('mapMathNodesThroughChanges keeps editing node intact when content is changed inside', () => {
+  const doc = Text.of(['aa $x$ bb']);
+  const nodes = [mathNode({ from: 3, to: 6, source: '$x$', contentHash: 'hash-x' })];
+  // Typing inside the formula — replaces 'x' with 'yz'.
+  const changes = ChangeSet.of([{ from: 4, to: 5, insert: 'yz' }], doc.length);
+  const newDoc = changes.apply(doc);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, newDoc, 2);
+  assert.equal(mapped.length, 1, 'node must survive interior edit');
+  assert.equal(mapped[0].from, 3);
+  assert.equal(mapped[0].to, 7);  // 'yz' is 2 chars vs 1, so to shifts by 1
+  assert.equal(mapped[0].source, '$yz$');
+});
+
+// ─── isMathNodeSourceValid: boundary-delete safety guard ─────────────────────
+// These tests cover the guard that prevents stale rendered HTML from being
+// shown after a delimiter-breaking edit (e.g. `$x$` → `x$` or `$x$` → `$x`).
+// The docChanged branch in mathPreviewStateField.update uses this check to drop
+// mapped nodes whose source no longer has valid delimiters, so raw text shows
+// immediately rather than a stale widget during the Rust AST debounce window.
+
+test('isMathNodeSourceValid accepts well-formed inline math', () => {
+  assert.equal(isMathNodeSourceValid('$x$'), true);
+  assert.equal(isMathNodeSourceValid('$x + y$'), true);
+});
+
+test('isMathNodeSourceValid accepts well-formed block math', () => {
+  assert.equal(isMathNodeSourceValid('$ x + y $'), true);
+});
+
+test('isMathNodeSourceValid rejects source missing opening delimiter', () => {
+  // Simulates `$x$` → `x$` — opening $ was deleted.
+  assert.equal(isMathNodeSourceValid('x$'), false);
+});
+
+test('isMathNodeSourceValid rejects source missing closing delimiter', () => {
+  // Simulates `$x$` → `$x` — closing $ was deleted.
+  assert.equal(isMathNodeSourceValid('$x'), false);
+});
+
+test('isMathNodeSourceValid rejects empty string', () => {
+  assert.equal(isMathNodeSourceValid(''), false);
+});
+
+test('isMathNodeSourceValid rejects single-char source', () => {
+  assert.equal(isMathNodeSourceValid('$'), false);
+});
+
+// ─── docChanged boundary-delete: combined mapping + validity filter ───────────
+// Verify that the mapping + isMathNodeSourceValid filter used in the docChanged
+// branch correctly drops nodes when a boundary delimiter is removed.
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: opening delimiter delete', () => {
+  // `$x$` with the opening `$` at position 0 deleted → doc becomes `x$`
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, to: 1, insert: '' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  // The mapper keeps the mapped node (from/to are remapped), but the source is invalid.
+  assert.equal(mapped.length, 1, 'mapper emits the node');
+  assert.equal(isMathNodeSourceValid(mapped[0].source), false,
+    'source must be flagged invalid so the docChanged branch drops it');
+});
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: closing delimiter delete', () => {
+  // `$x$` with the closing `$` at position 2 deleted → doc becomes `$x`
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 2, to: 3, insert: '' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1, 'mapper emits the node');
+  assert.equal(isMathNodeSourceValid(mapped[0].source), false,
+    'source must be flagged invalid so the docChanged branch drops it');
+});
+
+test('mapMathNodesThroughChanges + isMathNodeSourceValid: interior edit stays valid', () => {
+  // `$x$` with `x` replaced by `y` — both delimiters intact, node must survive.
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 1, to: 2, insert: 'y' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1);
+  assert.equal(isMathNodeSourceValid(mapped[0].source), true,
+    'interior edit must not invalidate the node');
+  assert.equal(mapped[0].source, '$y$');
+});
+
+// ─── computeDocChangedNodes: docChanged branch integration ────────────────────
+// These tests exercise the pure function that mathPreviewStateField.update uses
+// for the docChanged branch.  In particular they cover the editing-island
+// regression: previously the branch kept nodes with invalid source when their
+// prior view state was `editing-island`, which allowed transitionEditingIsland
+// to collapse them to `collapsed-preview` and render stale HTML over text like
+// `x$` or `$x` during the Rust AST debounce window.
+
+test('computeDocChangedNodes drops node when opening delimiter is deleted', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, to: 1, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0);
+});
+
+test('computeDocChangedNodes drops node when closing delimiter is deleted', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 2, to: 3, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0);
+});
+
+test('computeDocChangedNodes keeps node with valid source after interior edit', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 1, to: 2, insert: 'y' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].source, '$y$');
+});
+
+test('computeDocChangedNodes drops node unconditionally — no editing-island exemption', () => {
+  // Regression: the old docChanged branch kept editing-island nodes even when
+  // their source lost a delimiter, letting transitionEditingIsland later
+  // collapse them to a stale collapsed-preview widget.
+  // computeDocChangedNodes must drop any node with invalid source regardless
+  // of what view state it previously had.
+  const doc = Text.of(['text $x$ more']);
+  const nodes = [mathNode({ id: 'math:1', from: 5, to: 8, source: '$x$' })];
+  // Delete the opening $ — node was in editing-island state while the user typed.
+  const changes = ChangeSet.of([{ from: 5, to: 6, insert: '' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0,
+    'editing-island node with corrupted source must be dropped unconditionally');
+});
+
+// ─── complex / non-simple-dollar-pair Typst syntax: safe degradation ─────────
+// Typst math is always delimited by $...$ at the AST level, so the Rust parser
+// returns snippets that start and end with $.  isMathNodeSourceValid thus
+// correctly accepts all Rust-produced nodes.
+//
+// For any hypothetical node whose source does NOT start/end with $ (e.g. a
+// node fabricated by some future local heuristic, or corruption from an
+// unexpected edit), computeDocChangedNodes drops it immediately, so the user
+// sees raw text rather than a stale rendered widget.  That is the "safe
+// degradation" guarantee for non-simple-dollar-pair syntax.
+
+test('isMathNodeSourceValid accepts block math with whitespace padding', () => {
+  // Block math: Typst requires leading/trailing whitespace — both delimiters present.
+  assert.equal(isMathNodeSourceValid('$ x + y $'), true);
+  assert.equal(isMathNodeSourceValid('$ \\alpha + \\beta $'), true);
+});
+
+test('isMathNodeSourceValid accepts multiline block math', () => {
+  // Multi-line block math produced by the Rust AST — delimiters intact.
+  assert.equal(isMathNodeSourceValid('$ x +\n  y $'), true);
+});
+
+test('computeDocChangedNodes safely degrades non-dollar-delimited hypothetical node', () => {
+  // A node whose source somehow doesn't start/end with $ (e.g. from a future
+  // broken heuristic) is immediately dropped, preventing a stale widget.
+  const doc = Text.of(['some content here']);
+  const nodes = [mathNode({ from: 5, to: 12, source: 'content' })]; // no $ delimiters
+  const changes = ChangeSet.of([{ from: 4, to: 5, insert: 'X' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0,
+    'non-dollar-delimited node must be dropped (safe degradation, shows raw text)');
 });
 
 // Cross-language hash parity: these expected values are verified against the Rust

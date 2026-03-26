@@ -244,6 +244,40 @@ export function mergeShellNodes(
   };
 }
 
+// A mapped node source is valid only if both delimiters survived the edit.
+// Typst math always uses `$` on both ends, so a source that lost either
+// delimiter is no longer renderable and must not be shown as a stale widget.
+export function isMathNodeSourceValid(source: string): boolean {
+  return source.length >= 2 && source.startsWith('$') && source.endsWith('$');
+}
+
+/**
+ * Computes the next set of math nodes after a document change.
+ *
+ * Maps existing nodes through the changes and unconditionally drops any node
+ * whose source delimiters were corrupted by the edit — regardless of the
+ * node's prior view state (including `editing-island`).
+ *
+ * **Why unconditional?**  A node that was `editing-island` still shows raw
+ * text, so dropping it is safe.  Keeping it risks a later
+ * `transitionEditingIsland` collapsing it to `collapsed-preview`, which would
+ * then render stale HTML over now-invalid text (`x$`, `$x`, …) during the
+ * Rust AST debounce window — exactly the wrong-preview this function prevents.
+ *
+ * This is extracted as a pure function so it can be unit-tested without a
+ * DOM environment.
+ */
+export function computeDocChangedNodes(
+  nodes: readonly MathNode[],
+  changes: ChangeDesc,
+  doc: Text,
+  revision: DocRevision
+): MathNode[] {
+  return mapMathNodesThroughChanges(nodes, changes, doc, revision).filter((node) =>
+    isMathNodeSourceValid(node.source)
+  );
+}
+
 export function mapMathNodesThroughChanges(
   nodes: readonly MathNode[],
   changes: ChangeDesc,
