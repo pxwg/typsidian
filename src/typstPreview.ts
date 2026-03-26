@@ -569,6 +569,7 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           if (node == null) continue;
           if (node.revision !== update.ticket.docRevision) continue;
           if (node.contentHash !== update.ticket.sourceHash) continue;
+          if (nextState.currentContextHash !== '' && update.ticket.contextHash !== nextState.currentContextHash) continue;
           if (nextState.viewStates.get(node.id)?.kind === 'editing-island') continue;
 
           if (renderRecords === nextState.renderRecords) {
