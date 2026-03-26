@@ -22,6 +22,7 @@ import {
   computeDollarAutoPairEdits,
   computeDocChangedNodes,
   DocRevision,
+  findMathNodeBySelection,
   MathNode,
   MathArchivedEntry,
   MathNodeViewState,

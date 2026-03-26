@@ -62,6 +62,8 @@ export interface MathSelectionSnapshot {
   head?: number;
 }
 
+export type MathSelectionRangeSnapshot = MathSelectionSnapshot;
+
 export interface ChangedRegion {
   from: number;
   to: number;
@@ -329,6 +331,36 @@ export function selectionTouchesNode(
   }
 
   return selection.from <= node.to && selection.to >= node.from;
+}
+
+export function selectionWithinNode(node: MathNode, from: number, to: number): boolean {
+  return from >= node.from && to <= node.to;
+}
+
+export function findMathNodeBySelection(
+  nodes: readonly MathNode[],
+  from: number,
+  to: number,
+  options?: { includeCaretBoundaries?: boolean }
+): MathNode | null {
+  const snapshot: MathSelectionSnapshot = { from, to, empty: from === to };
+  for (const node of nodes) {
+    if (selectionTouchesNode(node, snapshot, options)) {
+      return node;
+    }
+  }
+  return null;
+}
+
+export function shouldKeepEditingIsland(
+  node: MathNode,
+  selection: MathSelectionSnapshot,
+  _bias?: 'start' | 'end'
+): boolean {
+  if (selection.empty) {
+    return selection.from >= node.from && selection.from <= node.to;
+  }
+  return selection.from < node.to && selection.to > node.from;
 }
 
 export function restoreArchivedEntry(
