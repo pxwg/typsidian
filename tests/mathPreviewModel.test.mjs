@@ -6,6 +6,7 @@ import {
   collectSelectionRevealNodeIds,
   computeDocChangedNodes,
   findMathNodeBySelection,
+  hashString,
   isMathNodeSourceValid,
   mapMathNodesThroughChanges,
   mergeShellNodes,
@@ -502,4 +503,18 @@ test('computeDocChangedNodes drops node unconditionally — no editing-island ex
   const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
   assert.equal(result.length, 0,
     'editing-island node with corrupted source must be dropped unconditionally');
+});
+
+// Cross-language hash parity: these expected values are verified against the Rust
+// hash_snippet implementation in src-tauri/src/main.rs (see its #[test] module).
+test('hashString produces FNV-1a 32-bit values matching Rust hash_snippet', () => {
+  assert.equal(hashString('$x$'), 'e028466f');
+  assert.equal(hashString('$ x $'), 'bd6ab47');
+  assert.equal(hashString('$\\alpha + \\beta$'), '6d3cad74');
+  assert.equal(hashString(''), '811c9dc5');
+});
+
+test('scanMathShellNodes content_hash uses same algorithm as hashString', () => {
+  const shells = scanMathShellNodes('$x$', [{ from: 0, to: 3 }]);
+  assert.equal(shells[0].content_hash, hashString('$x$'));
 });
