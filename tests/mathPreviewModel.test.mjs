@@ -505,6 +505,39 @@ test('computeDocChangedNodes drops node unconditionally — no editing-island ex
     'editing-island node with corrupted source must be dropped unconditionally');
 });
 
+// ─── complex / non-simple-dollar-pair Typst syntax: safe degradation ─────────
+// Typst math is always delimited by $...$ at the AST level, so the Rust parser
+// returns snippets that start and end with $.  isMathNodeSourceValid thus
+// correctly accepts all Rust-produced nodes.
+//
+// For any hypothetical node whose source does NOT start/end with $ (e.g. a
+// node fabricated by some future local heuristic, or corruption from an
+// unexpected edit), computeDocChangedNodes drops it immediately, so the user
+// sees raw text rather than a stale rendered widget.  That is the "safe
+// degradation" guarantee for non-simple-dollar-pair syntax.
+
+test('isMathNodeSourceValid accepts block math with whitespace padding', () => {
+  // Block math: Typst requires leading/trailing whitespace — both delimiters present.
+  assert.equal(isMathNodeSourceValid('$ x + y $'), true);
+  assert.equal(isMathNodeSourceValid('$ \\alpha + \\beta $'), true);
+});
+
+test('isMathNodeSourceValid accepts multiline block math', () => {
+  // Multi-line block math produced by the Rust AST — delimiters intact.
+  assert.equal(isMathNodeSourceValid('$ x +\n  y $'), true);
+});
+
+test('computeDocChangedNodes safely degrades non-dollar-delimited hypothetical node', () => {
+  // A node whose source somehow doesn't start/end with $ (e.g. from a future
+  // broken heuristic) is immediately dropped, preventing a stale widget.
+  const doc = Text.of(['some content here']);
+  const nodes = [mathNode({ from: 5, to: 12, source: 'content' })]; // no $ delimiters
+  const changes = ChangeSet.of([{ from: 4, to: 5, insert: 'X' }], doc.length);
+  const result = computeDocChangedNodes(nodes, changes, changes.apply(doc), 2);
+  assert.equal(result.length, 0,
+    'non-dollar-delimited node must be dropped (safe degradation, shows raw text)');
+});
+
 // Cross-language hash parity: these expected values are verified against the Rust
 // hash_snippet implementation in src-tauri/src/main.rs (see its #[test] module).
 test('hashString produces FNV-1a 32-bit values matching Rust hash_snippet', () => {
