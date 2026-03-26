@@ -440,6 +440,28 @@ class MathWidget extends WidgetType {
   }
 }
 
+class BlockSlotWidget extends WidgetType {
+  constructor(readonly heightPx: number) {
+    super();
+  }
+
+  eq(other: BlockSlotWidget) {
+    return this.heightPx === other.heightPx;
+  }
+
+  toDOM() {
+    const element = document.createElement('div');
+    element.className = 'cm-typst-block-slot';
+    element.setAttribute('aria-hidden', 'true');
+    element.style.height = `${this.heightPx}px`;
+    return element;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
 function placeholderHtml(isBlock: boolean): string {
   if (isBlock) {
     return '<div class="typst-display-math"><span style="color: inherit; font: inherit; opacity: 0.5;">...</span></div>';
@@ -466,10 +488,45 @@ function renderHtmlForNode(
   return renderRecord?.html ?? placeholderHtml(node.displayMode === 'block');
 }
 
-function buildMathDecorations(
+function blockNodeSharesLineWithText(
   state: EditorState,
-  mode: 'inline' | 'block'
-): DecorationSet {
+  node: MathNode
+): boolean {
+  const startLine = state.doc.lineAt(node.from);
+  const endLine = state.doc.lineAt(node.to);
+  const before = startLine.text.slice(0, node.from - startLine.from).trim();
+  const after = endLine.text.slice(node.to - endLine.from).trim();
+  return before.length > 0 || after.length > 0;
+}
+
+function currentFontSizePx(previewState: MathPreviewState): number | null {
+  const separator = previewState.currentContextHash.lastIndexOf(':');
+  if (separator < 0) return null;
+  const parsed = Number.parseFloat(
+    previewState.currentContextHash.slice(separator + 1)
+  );
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function estimateBlockPreviewHeightPx(
+  previewState: MathPreviewState,
+  node: MathNode
+): number {
+  const html = renderHtmlForNode(previewState, node);
+  const fontSizePx = currentFontSizePx(previewState) ?? 16;
+  const svgStyleHeightMatch = html.match(/height:\s*([0-9.]+)em\b/);
+
+  if (svgStyleHeightMatch != null) {
+    const heightEm = Number.parseFloat(svgStyleHeightMatch[1]);
+    if (Number.isFinite(heightEm) && heightEm > 0) {
+      return Math.max(fontSizePx * 1.5, heightEm * fontSizePx);
+    }
+  }
+
+  return fontSizePx * 1.5;
+}
+
+function buildInlineMathDecorations(state: EditorState): DecorationSet {
   const previewState = state.field(mathPreviewStateField);
   const builder = new RangeSetBuilder<Decoration>();
   let lastTo = -1;
@@ -477,39 +534,187 @@ function buildMathDecorations(
   for (const node of previewState.nodes) {
     if (node.to > state.doc.length) continue;
     if (node.from < lastTo) continue;
-    if (node.displayMode !== mode) continue;
+    if (node.displayMode !== 'inline') continue;
     if (previewState.expandedNodeIds.has(node.id)) {
       lastTo = node.to;
       continue;
     }
 
     const html = renderHtmlForNode(previewState, node);
-
-    if (node.displayMode === 'block') {
-      builder.add(
-        node.from,
-        node.to,
-        Decoration.replace({
-          widget: new MathWidget(node, html, true),
-          block: true,
-          inclusive: false,
-        })
-      );
-    } else {
-      builder.add(
-        node.from,
-        node.to,
-        Decoration.replace({
-          widget: new MathWidget(node, html, false),
-          inclusive: false,
-        })
-      );
-    }
+    builder.add(
+      node.from,
+      node.to,
+      Decoration.replace({
+        widget: new MathWidget(node, html, false),
+        inclusive: false,
+      })
+    );
 
     lastTo = node.to;
   }
 
   return builder.finish();
+}
+
+function buildBlockSourceDecorations(state: EditorState): DecorationSet {
+  const previewState = state.field(mathPreviewStateField);
+  const builder = new RangeSetBuilder<Decoration>();
+  let lastTo = -1;
+
+  for (const node of previewState.nodes) {
+    if (node.to > state.doc.length) continue;
+    if (node.from < lastTo) continue;
+    if (node.displayMode !== 'block') continue;
+    if (previewState.expandedNodeIds.has(node.id)) {
+      lastTo = node.to;
+      continue;
+    }
+
+    builder.add(
+      node.from,
+      node.to,
+      Decoration.mark({ class: 'cm-typst-hidden-source' })
+    );
+    if (blockNodeSharesLineWithText(state, node)) {
+      builder.add(
+        node.to,
+        node.to,
+        Decoration.widget({
+          widget: new BlockSlotWidget(
+            estimateBlockPreviewHeightPx(previewState, node)
+          ),
+          block: true,
+          side: 1,
+        })
+      );
+    }
+    lastTo = node.to;
+  }
+
+  return builder.finish();
+}
+
+interface BlockOverlayItem {
+  nodeId: string;
+  html: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function coordsAtNodeBoundary(
+  view: EditorView,
+  pos: number,
+  side: -1 | 1
+): ReturnType<EditorView['coordsAtPos']> {
+  return view.coordsAtPos(pos, side) ?? view.coordsAtPos(pos);
+}
+
+function measureBlockOverlayItems(
+  view: EditorView,
+  previewState: MathPreviewState
+): BlockOverlayItem[] {
+  const items: BlockOverlayItem[] = [];
+  const scrollRect = view.scrollDOM.getBoundingClientRect();
+
+  for (const node of previewState.nodes) {
+    if (node.displayMode !== 'block') continue;
+    if (previewState.expandedNodeIds.has(node.id)) continue;
+    if (!isNodeVisible(view, node)) continue;
+
+    const start = coordsAtNodeBoundary(view, node.from, 1);
+    const end = coordsAtNodeBoundary(view, node.to, -1);
+    if (start == null || end == null) continue;
+
+    const anchorTop = blockNodeSharesLineWithText(view.state, node)
+      ? end.bottom
+      : start.top;
+    const top = Math.max(
+      0,
+      anchorTop - scrollRect.top + view.scrollDOM.scrollTop
+    );
+    const bottom = Math.max(
+      top,
+      end.bottom - scrollRect.top + view.scrollDOM.scrollTop
+    );
+    items.push({
+      nodeId: node.id,
+      html: renderHtmlForNode(previewState, node),
+      left: 0,
+      top,
+      width: view.scrollDOM.clientWidth,
+      height: Math.max(bottom - top, start.bottom - start.top),
+    });
+  }
+
+  return items;
+}
+
+function applyBlockOverlayItems(
+  overlayRoot: HTMLDivElement,
+  items: readonly BlockOverlayItem[]
+) {
+  overlayRoot.replaceChildren();
+
+  for (const item of items) {
+    const element = document.createElement('div');
+    element.className = 'cm-typst-block-overlay-item cm-typst-math-wrapper';
+    element.setAttribute('aria-hidden', 'true');
+    element.style.left = `${item.left}px`;
+    element.style.top = `${item.top}px`;
+    element.style.width = `${item.width}px`;
+    element.style.minHeight = `${item.height}px`;
+    element.innerHTML = item.html;
+    overlayRoot.appendChild(element);
+  }
+}
+
+function createBlockMathOverlayPlugin(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      private readonly overlayRoot: HTMLDivElement;
+      private readonly previousScrollPosition: string;
+
+      constructor(readonly view: EditorView) {
+        this.overlayRoot = document.createElement('div');
+        this.overlayRoot.className = 'cm-typst-block-overlay-root';
+        this.previousScrollPosition = this.view.scrollDOM.style.position;
+
+        if (window.getComputedStyle(this.view.scrollDOM).position === 'static') {
+          this.view.scrollDOM.style.position = 'relative';
+        }
+
+        this.view.scrollDOM.appendChild(this.overlayRoot);
+        this.render();
+      }
+
+      update(update: ViewUpdate) {
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          update.geometryChanged ||
+          update.startState.field(mathPreviewStateField) !==
+            update.state.field(mathPreviewStateField)
+        ) {
+          this.render();
+        }
+      }
+
+      destroy() {
+        this.overlayRoot.remove();
+        this.view.scrollDOM.style.position = this.previousScrollPosition;
+      }
+
+      private render() {
+        this.view.requestMeasure({
+          read: (view) => measureBlockOverlayItems(view, view.state.field(mathPreviewStateField)),
+          write: (items) => applyBlockOverlayItems(this.overlayRoot, items),
+        });
+      }
+    }
+  );
 }
 
 function createParseScheduler(api: TypstParseAPI): Extension {
@@ -674,10 +879,10 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
 export function typstRichMath(api: TypstParseAPI): Extension {
   const blockMathDecorationsField = StateField.define<DecorationSet>({
     create(state) {
-      return buildMathDecorations(state, 'block');
+      return buildBlockSourceDecorations(state);
     },
     update(_value, tr) {
-      return buildMathDecorations(tr.state, 'block');
+      return buildBlockSourceDecorations(tr.state);
     },
     provide: (field) => EditorView.decorations.from(field),
   });
@@ -687,7 +892,7 @@ export function typstRichMath(api: TypstParseAPI): Extension {
       decorations: DecorationSet;
 
       constructor(view: EditorView) {
-        this.decorations = buildMathDecorations(view.state, 'inline');
+        this.decorations = buildInlineMathDecorations(view.state);
       }
 
       update(update: ViewUpdate) {
@@ -698,7 +903,7 @@ export function typstRichMath(api: TypstParseAPI): Extension {
           update.startState.field(mathPreviewStateField) !==
             update.state.field(mathPreviewStateField)
         ) {
-          this.decorations = buildMathDecorations(update.state, 'inline');
+          this.decorations = buildInlineMathDecorations(update.state);
         }
       }
     },
@@ -710,6 +915,7 @@ export function typstRichMath(api: TypstParseAPI): Extension {
   return [
     mathPreviewStateField,
     blockMathDecorationsField,
+    createBlockMathOverlayPlugin(),
     inlineMathPreviewPlugin,
     createParseScheduler(api),
     createRenderScheduler(api),

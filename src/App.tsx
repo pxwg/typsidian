@@ -229,7 +229,31 @@ export default function App() {
   }
 
   .cm-typst-hidden-source {
-    display: none;
+    color: transparent !important;
+    caret-color: transparent !important;
+  }
+
+  .cm-typst-hidden-source::selection {
+    color: transparent !important;
+  }
+
+  .cm-typst-block-overlay-root {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .cm-typst-block-overlay-item {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .cm-typst-block-slot {
+    pointer-events: none;
   }
 
   .cm-editor,
@@ -247,6 +271,10 @@ export default function App() {
 
   .cm-editor {
     background: #252b39;
+  }
+
+  .cm-scroller {
+    position: relative;
   }
 
   .cm-gutters {
