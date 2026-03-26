@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import CodeMirror, { basicSetup } from "@uiw/react-codemirror";
-import { Vim, vim } from "@replit/codemirror-vim";
-import type { EditorView } from "@codemirror/view";
+import { Vim, getCM, vim } from "@replit/codemirror-vim";
+import { Prec } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import {
   typstRichMath,
   type TypstAstNode,
@@ -140,6 +141,37 @@ function addSvgEmSizing(svg: string, fontSizePt: number): string {
 function decodePathFromUri(uri: string): string | null {
   return uri.startsWith("file://") ? uriToDisplayPath(uri) : null;
 }
+
+function isVimInsertMode(view: EditorView): boolean {
+  const cm = getCM(view);
+  return Boolean(cm?.state.vim?.insertMode);
+}
+
+const vimImeGuard = Prec.highest(
+  EditorView.domEventHandlers({
+    beforeinput(event, view) {
+      if (isVimInsertMode(view)) return false;
+      if (event.inputType.startsWith("insert")) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    },
+    compositionstart(event, view) {
+      if (isVimInsertMode(view)) return false;
+      event.preventDefault();
+      return true;
+    },
+    keydown(event, view) {
+      if (isVimInsertMode(view)) return false;
+      if (event.isComposing && event.key === "Enter") {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    },
+  }),
+);
 
 export default function App() {
   const [wasmReady, setWasmReady] = useState(false);
@@ -295,6 +327,7 @@ export default function App() {
 
   const extensions = useMemo(() => {
     const result = [
+      vimImeGuard,
       vim({ status: true }),
       basicSetup({
         highlightActiveLine: false,
