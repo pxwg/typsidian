@@ -15,19 +15,16 @@ import {
   StateField,
 } from '@codemirror/state';
 import {
-  collectSelectionRevealNodeIds,
   computeDocChangedNodes,
   DocRevision,
-  findMathNodeBySelection,
   MathNode,
   MathArchivedEntry,
-  MathSelectionSnapshot,
   MathNodeViewState,
   MathRenderRecord,
   reconcileMathNodes,
   RenderTicket,
   restoreArchivedEntry,
-  shouldKeepEditingIsland,
+  selectionTouchesNode,
   TypstAstNode,
 } from './mathPreviewModel';
 
@@ -54,11 +51,6 @@ interface RenderedMathUpdate {
   error?: string;
 }
 
-type MathIntent =
-  | { type: 'enter'; nodeId: string; selection?: EditorSelection }
-  | { type: 'leave'; nodeId: string }
-  | { type: 'leave-current' };
-
 interface MathPreviewState {
   docRevision: DocRevision;
   nextNodeOrdinal: number;
@@ -66,10 +58,7 @@ interface MathPreviewState {
   viewStates: Map<string, MathNodeViewState>;
   renderRecords: Map<string, MathRenderRecord>;
   archivedEntries: Map<string, MathArchivedEntry>;
-  editingNodeId: string | null;
-  selectionRevealNodeIds: Set<string>;
-  compositionNodeId: string | null;
-  pendingCompositionExitNodeId: string | null;
+  expandedNodeIds: Set<string>;
   currentContextHash: string;
 }
 
@@ -81,10 +70,7 @@ function createEmptyMathPreviewState(): MathPreviewState {
     viewStates: new Map(),
     renderRecords: new Map(),
     archivedEntries: new Map(),
-    editingNodeId: null,
-    selectionRevealNodeIds: new Set(),
-    compositionNodeId: null,
-    pendingCompositionExitNodeId: null,
+    expandedNodeIds: new Set(),
     currentContextHash: '',
   };
 }
@@ -110,14 +96,12 @@ function renderContextHash(context: TypstRenderContext): string {
 
 const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
 const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
-const applyMathIntentEffect = StateEffect.define<MathIntent>();
 const setContextHashEffect = StateEffect.define<string>();
-const setCompositionStateEffect = StateEffect.define<{
-  compositionNodeId?: string | null;
-  pendingCompositionExitNodeId?: string | null;
-}>();
 
-function getNodeById(nodes: readonly MathNode[], nodeId: string | null): MathNode | null {
+function getNodeById(
+  nodes: readonly MathNode[],
+  nodeId: string | null
+): MathNode | null {
   if (nodeId == null) return null;
   return nodes.find((node) => node.id === nodeId) ?? null;
 }
@@ -126,114 +110,32 @@ function getCollapsedViewState(node: MathNode): MathNodeViewState {
   return { kind: 'collapsed-preview', revision: node.revision };
 }
 
-function getStaleViewState(node: MathNode, previousHtml?: string): MathNodeViewState {
+function getStaleViewState(
+  node: MathNode,
+  previousHtml?: string
+): MathNodeViewState {
   return { kind: 'rendering-stale', revision: node.revision, previousHtml };
 }
 
-function getEditingViewState(
-  node: MathNode,
-  selection: EditorSelection | null,
-  bias?: 'start' | 'end'
-): MathNodeViewState {
-  if (bias != null) {
-    return { kind: 'editing-island', revision: node.revision, selectionBias: bias };
-  }
-
-  const main = selection?.main;
-  if (main != null) {
-    if (main.head <= node.from) {
-      return { kind: 'editing-island', revision: node.revision, selectionBias: 'start' };
-    }
-    if (main.head >= node.to) {
-      return { kind: 'editing-island', revision: node.revision, selectionBias: 'end' };
-    }
-  }
-
+function getExpandedViewState(node: MathNode): MathNodeViewState {
   return { kind: 'editing-island', revision: node.revision };
 }
 
-function getInteriorSelectionAnchor(
-  node: MathNode,
-  direction: 'forward' | 'backward' = 'forward'
-): number {
-  if (node.to - node.from <= 1) {
-    return node.from;
-  }
+function collectExpandedNodeIds(
+  nodes: readonly MathNode[],
+  selection: EditorSelection
+): Set<string> {
+  const expanded = new Set<string>();
 
-  return direction === 'forward' ? node.from + 1 : node.to - 1;
-}
-
-function toSelectionSnapshot(selection: EditorSelection): MathSelectionSnapshot {
-  const main = selection.main;
-  return {
-    from: main.from,
-    to: main.to,
-    empty: main.empty,
-    head: main.head,
-  };
-}
-
-function toSelectionRangeSnapshots(selection: EditorSelection): MathSelectionSnapshot[] {
-  return selection.ranges.map((range) => ({
-    from: range.from,
-    to: range.to,
-    empty: range.empty,
-    head: range.head,
-  }));
-}
-
-function applyMathIntent(
-  previewState: MathPreviewState,
-  intent: MathIntent,
-  fallbackSelection: EditorSelection
-): MathPreviewState {
-  if (intent.type === 'leave-current') {
-    if (previewState.editingNodeId == null) return previewState;
-    const currentNode = getNodeById(previewState.nodes, previewState.editingNodeId);
-    if (currentNode == null) return { ...previewState, editingNodeId: null };
-
-    const viewStates = new Map(previewState.viewStates);
-    viewStates.set(currentNode.id, getCollapsedViewState(currentNode));
-    return {
-      ...previewState,
-      viewStates,
-      editingNodeId: null,
-      pendingCompositionExitNodeId: null,
-    };
-  }
-
-  const node = getNodeById(previewState.nodes, intent.nodeId);
-  if (node == null) return previewState;
-
-  const viewStates = new Map(previewState.viewStates);
-
-  if (intent.type === 'leave') {
-    viewStates.set(node.id, getCollapsedViewState(node));
-    return {
-      ...previewState,
-      viewStates,
-      editingNodeId: previewState.editingNodeId === node.id ? null : previewState.editingNodeId,
-    };
-  }
-
-  if (previewState.editingNodeId != null && previewState.editingNodeId !== node.id) {
-    const currentEditingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
-    if (currentEditingNode != null) {
-      viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
+  for (const node of nodes) {
+    if (
+      selectionTouchesNode(node, selection, { includeCaretBoundaries: true })
+    ) {
+      expanded.add(node.id);
     }
   }
 
-  viewStates.set(
-    node.id,
-    getEditingViewState(node, intent.selection ?? fallbackSelection)
-  );
-
-  return {
-    ...previewState,
-    viewStates,
-    editingNodeId: node.id,
-    pendingCompositionExitNodeId: null,
-  };
+  return expanded;
 }
 
 function updateArchivedEntries(
@@ -261,33 +163,32 @@ function reconcileViewState(
   nextNodes: readonly MathNode[],
   selection: EditorSelection,
   currentContextHash: string
-): Pick<MathPreviewState, 'viewStates' | 'renderRecords' | 'editingNodeId'> {
+): Pick<MathPreviewState, 'viewStates' | 'renderRecords' | 'expandedNodeIds'> {
   const nextViewStates = new Map<string, MathNodeViewState>();
   const nextRenderRecords = new Map<string, MathRenderRecord>();
-  const selectionSnapshot = toSelectionSnapshot(selection);
+  const expandedNodeIds = collectExpandedNodeIds(nextNodes, selection);
 
   for (const node of nextNodes) {
     const previousViewState = previousState.viewStates.get(node.id);
-    if (previousViewState?.kind === 'editing-island') {
-      nextViewStates.set(node.id, { ...previousViewState, revision: node.revision });
-    } else if (previousViewState?.kind === 'render-error') {
-      nextViewStates.set(node.id, { ...previousViewState, revision: node.revision });
+
+    if (previousViewState?.kind === 'render-error') {
+      nextViewStates.set(node.id, {
+        ...previousViewState,
+        revision: node.revision,
+      });
+    } else if (expandedNodeIds.has(node.id)) {
+      nextViewStates.set(node.id, getExpandedViewState(node));
     } else {
-      const archivedEntry = restoreArchivedEntry(previousState.archivedEntries, node);
+      const archivedEntry = restoreArchivedEntry(
+        previousState.archivedEntries,
+        node
+      );
       const previousHtml =
-        previousState.renderRecords.get(node.id)?.html ?? archivedEntry?.renderRecord?.html;
+        previousState.renderRecords.get(node.id)?.html ??
+        archivedEntry?.renderRecord?.html;
       nextViewStates.set(node.id, getStaleViewState(node, previousHtml));
 
-      if (
-        archivedEntry?.viewState?.kind === 'editing-island' &&
-        selectionSnapshot.from >= node.from &&
-        selectionSnapshot.to <= node.to
-      ) {
-        nextViewStates.set(node.id, {
-          ...archivedEntry.viewState,
-          revision: node.revision,
-        });
-      } else if (archivedEntry?.viewState?.kind === 'render-error') {
+      if (archivedEntry?.viewState?.kind === 'render-error') {
         nextViewStates.set(node.id, {
           ...archivedEntry.viewState,
           revision: node.revision,
@@ -299,163 +200,70 @@ function reconcileViewState(
       previousState.renderRecords.get(node.id) ??
       restoreArchivedEntry(previousState.archivedEntries, node)?.renderRecord;
     const contextMatches =
-      currentContextHash === '' || previousRenderRecord?.contextHash === currentContextHash;
-    if (previousRenderRecord?.sourceHash === node.contentHash && contextMatches) {
+      currentContextHash === '' ||
+      previousRenderRecord?.contextHash === currentContextHash;
+
+    if (
+      previousRenderRecord?.sourceHash === node.contentHash &&
+      contextMatches
+    ) {
       nextRenderRecords.set(node.id, previousRenderRecord);
-      if (nextViewStates.get(node.id)?.kind !== 'editing-island') {
+      if (!expandedNodeIds.has(node.id)) {
         nextViewStates.set(node.id, getCollapsedViewState(node));
       }
     }
   }
 
-  const editingNode = getNodeById(nextNodes, previousState.editingNodeId);
-
   return {
     viewStates: nextViewStates,
     renderRecords: nextRenderRecords,
-    editingNodeId: editingNode?.id ?? null,
+    expandedNodeIds,
   };
 }
 
-function transitionEditingIsland(
+function syncExpandedNodes(
   previewState: MathPreviewState,
   selection: EditorSelection
 ): MathPreviewState {
-  const selectionSnapshot = toSelectionSnapshot(selection);
-  const selectionRangeSnapshots = toSelectionRangeSnapshots(selection);
-  const selectionRevealNodeIds = collectSelectionRevealNodeIds(
-    previewState.nodes,
-    selectionRangeSnapshots,
-    previewState.editingNodeId
-  );
-  const currentEditingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
-
-  if (selection.ranges.length > 1) {
-    if (currentEditingNode == null) {
-      if (
-        selectionRevealNodeIds.size === previewState.selectionRevealNodeIds.size &&
-        [...selectionRevealNodeIds].every((nodeId) =>
-          previewState.selectionRevealNodeIds.has(nodeId)
-        )
-      ) {
-        return previewState;
-      }
-      return {
-        ...previewState,
-        selectionRevealNodeIds,
-      };
-    }
-
-    const viewStates = new Map(previewState.viewStates);
-    viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
-    return {
-      ...previewState,
-      viewStates,
-      editingNodeId: null,
-      selectionRevealNodeIds,
-      pendingCompositionExitNodeId: null,
-    };
-  }
-
-  if (currentEditingNode != null) {
-    const currentEditingState = previewState.viewStates.get(currentEditingNode.id);
-    let staysActive = shouldKeepEditingIsland(
-      currentEditingNode,
-      selectionSnapshot,
-      currentEditingState?.kind === 'editing-island'
-        ? currentEditingState.selectionBias
-        : undefined
+  const expandedNodeIds = collectExpandedNodeIds(previewState.nodes, selection);
+  const sameExpandedSet =
+    expandedNodeIds.size === previewState.expandedNodeIds.size &&
+    [...expandedNodeIds].every((nodeId) =>
+      previewState.expandedNodeIds.has(nodeId)
     );
 
-    if (
-      !staysActive &&
-      previewState.pendingCompositionExitNodeId === currentEditingNode.id
-    ) {
-      staysActive = true;
-    }
-
-    if (staysActive) {
-      const viewStates = new Map(previewState.viewStates);
-      viewStates.set(currentEditingNode.id, getEditingViewState(currentEditingNode, selection));
-      return {
-        ...previewState,
-        viewStates,
-        editingNodeId: currentEditingNode.id,
-        selectionRevealNodeIds,
-        pendingCompositionExitNodeId:
-          previewState.pendingCompositionExitNodeId === currentEditingNode.id
-            ? null
-            : previewState.pendingCompositionExitNodeId,
-      };
-    }
-
-    const viewStates = new Map(previewState.viewStates);
-    viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
-
-    return {
-      ...previewState,
-      viewStates,
-      editingNodeId: null,
-      selectionRevealNodeIds,
-      pendingCompositionExitNodeId: null,
-    };
+  if (sameExpandedSet) {
+    return previewState;
   }
 
-  if (
-    selectionRevealNodeIds.size !== previewState.selectionRevealNodeIds.size ||
-    [...selectionRevealNodeIds].some((nodeId) => !previewState.selectionRevealNodeIds.has(nodeId))
-  ) {
-    if (selectionRevealNodeIds.size === 0 && previewState.selectionRevealNodeIds.size === 0) {
-      return previewState;
+  const viewStates = new Map(previewState.viewStates);
+
+  for (const node of previewState.nodes) {
+    if (expandedNodeIds.has(node.id)) {
+      viewStates.set(node.id, getExpandedViewState(node));
+      continue;
     }
-    return {
-      ...previewState,
-      selectionRevealNodeIds,
-    };
+
+    const existing = viewStates.get(node.id);
+    if (existing?.kind === 'render-error') continue;
+
+    const renderRecord = previewState.renderRecords.get(node.id);
+    const contextMatches =
+      previewState.currentContextHash === '' ||
+      renderRecord?.contextHash === previewState.currentContextHash;
+
+    if (renderRecord?.sourceHash === node.contentHash && contextMatches) {
+      viewStates.set(node.id, getCollapsedViewState(node));
+    } else {
+      viewStates.set(node.id, getStaleViewState(node, renderRecord?.html));
+    }
   }
 
-  return previewState;
-}
-
-function findNodeAtCaretBoundary(
-  nodes: readonly MathNode[],
-  pos: number,
-  side: 'start' | 'end'
-): MathNode | null {
-  return (
-    nodes.find((node) => (side === 'start' ? node.from === pos : node.to === pos)) ?? null
-  );
-}
-
-function findNodeForDirectionalEntry(
-  state: EditorState,
-  nodes: readonly MathNode[],
-  pos: number,
-  direction: 'forward' | 'backward'
-): { node: MathNode; anchor: number } | null {
-  if (direction === 'forward') {
-    for (const node of nodes) {
-      if (node.from < pos) continue;
-      const gap = state.doc.sliceString(pos, node.from);
-      if (/^\s*$/.test(gap)) {
-        return { node, anchor: getInteriorSelectionAnchor(node, 'forward') };
-      }
-      break;
-    }
-    return null;
-  }
-
-  for (let index = nodes.length - 1; index >= 0; index -= 1) {
-    const node = nodes[index];
-    if (node.to > pos) continue;
-    const gap = state.doc.sliceString(node.to, pos);
-    if (/^\s*$/.test(gap)) {
-      return { node, anchor: getInteriorSelectionAnchor(node, 'backward') };
-    }
-    break;
-  }
-
-  return null;
+  return {
+    ...previewState,
+    viewStates,
+    expandedNodeIds,
+  };
 }
 
 const mathPreviewStateField = StateField.define<MathPreviewState>({
@@ -467,29 +275,21 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
 
     if (tr.docChanged) {
       const docRevision = value.docRevision + 1;
-      // Only remap existing nodes through the document changes — no heuristic scanning.
-      // New or corrected node boundaries come exclusively from the Rust AST via
-      // setParsedNodesEffect, eliminating the semantic divergence caused by the old
-      // dollar-sign scanner (wrong boundaries for long formulas, one-sided delimiter
-      // edits, and non-math dollar signs in plain text).
-      // Remap existing nodes and unconditionally drop any whose delimiters
-      // were corrupted.  Nodes with invalid source are dropped even if they
-      // were previously `editing-island`: transitionEditingIsland (called
-      // later in the same update) could otherwise collapse such a node to
-      // `collapsed-preview` and render stale HTML over text like `x$` or
-      // `$x` during the Rust AST debounce window.
       const mappedNodes = computeDocChangedNodes(
         value.nodes,
         tr.changes,
         tr.state.doc,
         docRevision
       );
+      const nextExpandedNodeIds = collectExpandedNodeIds(
+        mappedNodes,
+        tr.state.selection
+      );
       const nextViewStates = new Map<string, MathNodeViewState>();
 
       for (const node of mappedNodes) {
-        const currentViewState = value.viewStates.get(node.id);
-        if (currentViewState?.kind === 'editing-island') {
-          nextViewStates.set(node.id, { ...currentViewState, revision: docRevision });
+        if (nextExpandedNodeIds.has(node.id)) {
+          nextViewStates.set(node.id, getExpandedViewState(node));
           continue;
         }
 
@@ -508,27 +308,13 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           value,
           mappedNodes
         ),
+        expandedNodeIds: nextExpandedNodeIds,
       };
     }
 
     for (const effect of tr.effects) {
       if (effect.is(setContextHashEffect)) {
         nextState = { ...nextState, currentContextHash: effect.value };
-        continue;
-      }
-
-      if (effect.is(setCompositionStateEffect)) {
-        nextState = {
-          ...nextState,
-          compositionNodeId:
-            effect.value.compositionNodeId !== undefined
-              ? effect.value.compositionNodeId
-              : nextState.compositionNodeId,
-          pendingCompositionExitNodeId:
-            effect.value.pendingCompositionExitNodeId !== undefined
-              ? effect.value.pendingCompositionExitNodeId
-              : nextState.pendingCompositionExitNodeId,
-        };
         continue;
       }
 
@@ -569,8 +355,12 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           if (node == null) continue;
           if (node.revision !== update.ticket.docRevision) continue;
           if (node.contentHash !== update.ticket.sourceHash) continue;
-          if (nextState.currentContextHash !== '' && update.ticket.contextHash !== nextState.currentContextHash) continue;
-          if (nextState.viewStates.get(node.id)?.kind === 'editing-island') continue;
+          if (
+            nextState.currentContextHash !== '' &&
+            update.ticket.contextHash !== nextState.currentContextHash
+          ) {
+            continue;
+          }
 
           if (renderRecords === nextState.renderRecords) {
             renderRecords = new Map(renderRecords);
@@ -604,16 +394,11 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           renderRecords,
           viewStates,
         };
-        continue;
-      }
-
-      if (effect.is(applyMathIntentEffect)) {
-        nextState = applyMathIntent(nextState, effect.value, tr.state.selection);
       }
     }
 
     if (tr.docChanged || tr.selection) {
-      nextState = transitionEditingIsland(nextState, tr.state.selection);
+      nextState = syncExpandedNodes(nextState, tr.state.selection);
     }
 
     return nextState;
@@ -638,35 +423,20 @@ class MathWidget extends WidgetType {
     );
   }
 
-  toDOM(view: EditorView) {
+  toDOM(_view: EditorView) {
     const element = document.createElement(this.isBlock ? 'div' : 'span');
     element.className = this.isBlock
       ? 'cm-typst-math-wrapper cm-typst-block-preview'
       : 'cm-typst-math-wrapper cm-typst-inline-preview';
-    element.style.cursor = 'text';
+    element.style.pointerEvents = 'none';
     element.style.userSelect = 'none';
+    element.setAttribute('aria-hidden', 'true');
     element.innerHTML = this.html;
-
-    element.addEventListener('mousedown', (event) => {
-      event.preventDefault();
-      const anchor = getInteriorSelectionAnchor(this.node, 'forward');
-      view.dispatch({
-        selection: { anchor },
-        effects: applyMathIntentEffect.of({
-          type: 'enter',
-          nodeId: this.node.id,
-          selection: EditorSelection.single(anchor),
-        }),
-        scrollIntoView: true,
-      });
-      view.focus();
-    });
-
     return element;
   }
 
   ignoreEvent() {
-    return false;
+    return true;
   }
 }
 
@@ -678,7 +448,10 @@ function placeholderHtml(isBlock: boolean): string {
   return '<span class="typst-inline-math" style="color: inherit; font: inherit; opacity: 0.5;">...</span>';
 }
 
-function renderHtmlForNode(previewState: MathPreviewState, node: MathNode): string {
+function renderHtmlForNode(
+  previewState: MathPreviewState,
+  node: MathNode
+): string {
   const renderRecord = previewState.renderRecords.get(node.id);
   const viewState = previewState.viewStates.get(node.id);
 
@@ -705,12 +478,7 @@ function buildMathDecorations(
     if (node.to > state.doc.length) continue;
     if (node.from < lastTo) continue;
     if (node.displayMode !== mode) continue;
-
-    const viewState = previewState.viewStates.get(node.id);
-    if (
-      viewState?.kind === 'editing-island' ||
-      previewState.selectionRevealNodeIds.has(node.id)
-    ) {
+    if (previewState.expandedNodeIds.has(node.id)) {
       lastTo = node.to;
       continue;
     }
@@ -789,7 +557,9 @@ function createParseScheduler(api: TypstParseAPI): Extension {
 }
 
 function isNodeVisible(view: EditorView, node: MathNode): boolean {
-  return view.visibleRanges.some((range) => node.from < range.to && node.to > range.from);
+  return view.visibleRanges.some(
+    (range) => node.from < range.to && node.to > range.from
+  );
 }
 
 function createRenderScheduler(api: TypstParseAPI): Extension {
@@ -827,7 +597,6 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
           return;
         }
 
-        // Run outside CodeMirror's active update cycle because this path may dispatch effects.
         this.timer = window.setTimeout(() => {
           this.timer = null;
           if (!this.view.dom.isConnected) return;
@@ -847,10 +616,14 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
 
         for (const node of previewState.nodes) {
           if (!isNodeVisible(this.view, node)) continue;
-          if (previewState.viewStates.get(node.id)?.kind === 'editing-island') continue;
 
           const renderRecord = previewState.renderRecords.get(node.id);
-          if (renderRecord?.sourceHash === node.contentHash && renderRecord?.contextHash === contextHash) continue;
+          if (
+            renderRecord?.sourceHash === node.contentHash &&
+            renderRecord?.contextHash === contextHash
+          ) {
+            continue;
+          }
 
           const ticket: RenderTicket = {
             nodeId: node.id,
@@ -864,7 +637,11 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
           this.pending.set(node.id, pendingKey);
 
           api
-            .renderMath(node.source, node.displayMode === 'block', renderContext)
+            .renderMath(
+              node.source,
+              node.displayMode === 'block',
+              renderContext
+            )
             .then((html) => {
               if (!this.view.dom.isConnected) return;
               if (this.pending.get(node.id) !== pendingKey) return;
@@ -880,7 +657,11 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
               this.pending.delete(node.id);
               this.view.dispatch({
                 effects: setRenderedMathEffect.of([
-                  { ticket, error: error instanceof Error ? error.message : 'Render error' },
+                  {
+                    ticket,
+                    error:
+                      error instanceof Error ? error.message : 'Render error',
+                  },
                 ]),
               });
             });
@@ -888,130 +669,6 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
       }
     }
   );
-}
-
-function createMathInteractionHandlers(): Extension {
-  return EditorView.domEventHandlers({
-    compositionstart(_event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const main = view.state.selection.main;
-      const node = findMathNodeBySelection(previewState.nodes, main.from, main.to, {
-        includeCaretBoundaries: true,
-      });
-      if (node == null) return false;
-
-      view.dispatch({
-        effects: [
-          setCompositionStateEffect.of({
-            compositionNodeId: node.id,
-            pendingCompositionExitNodeId: null,
-          }),
-          applyMathIntentEffect.of({
-            type: 'enter',
-            nodeId: node.id,
-            selection: view.state.selection,
-          }),
-        ],
-      });
-      return false;
-    },
-    compositionend(_event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const nodeId = previewState.compositionNodeId ?? previewState.editingNodeId;
-      if (nodeId == null) return false;
-
-      view.dispatch({
-        effects: applyMathIntentEffect.of({
-          type: 'enter',
-          nodeId,
-          selection: view.state.selection,
-        }),
-      });
-      view.dispatch({
-        effects: setCompositionStateEffect.of({
-          compositionNodeId: null,
-          pendingCompositionExitNodeId: nodeId,
-        }),
-      });
-      return false;
-    },
-    keydown(event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const main = view.state.selection.main;
-      if (main.empty && previewState.editingNodeId == null) {
-        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'start');
-          const entry =
-            boundaryNode != null
-              ? {
-                  node: boundaryNode,
-                  anchor: getInteriorSelectionAnchor(boundaryNode, 'forward'),
-                }
-              : findNodeForDirectionalEntry(
-                  view.state,
-                  previewState.nodes,
-                  main.head,
-                  'forward'
-                );
-          if (entry != null) {
-            event.preventDefault();
-            view.dispatch({
-              selection: { anchor: entry.anchor },
-              effects: applyMathIntentEffect.of({
-                type: 'enter',
-                nodeId: entry.node.id,
-                selection: EditorSelection.single(entry.anchor),
-              }),
-              scrollIntoView: true,
-            });
-            return true;
-          }
-        }
-
-        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'end');
-          const entry =
-            boundaryNode != null
-              ? {
-                  node: boundaryNode,
-                  anchor: getInteriorSelectionAnchor(boundaryNode, 'backward'),
-                }
-              : findNodeForDirectionalEntry(
-                  view.state,
-                  previewState.nodes,
-                  main.head,
-                  'backward'
-                );
-          if (entry != null) {
-            event.preventDefault();
-            view.dispatch({
-              selection: { anchor: entry.anchor },
-              effects: applyMathIntentEffect.of({
-                type: 'enter',
-                nodeId: entry.node.id,
-                selection: EditorSelection.single(entry.anchor),
-              }),
-              scrollIntoView: true,
-            });
-            return true;
-          }
-        }
-      }
-
-      const editingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
-      if (editingNode == null) return false;
-
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        view.dispatch({
-          effects: applyMathIntentEffect.of({ type: 'leave-current' }),
-        });
-        return true;
-      }
-
-      return false;
-    },
-  });
 }
 
 export function typstRichMath(api: TypstParseAPI): Extension {
@@ -1054,7 +711,6 @@ export function typstRichMath(api: TypstParseAPI): Extension {
     mathPreviewStateField,
     blockMathDecorationsField,
     inlineMathPreviewPlugin,
-    createMathInteractionHandlers(),
     createParseScheduler(api),
     createRenderScheduler(api),
   ];

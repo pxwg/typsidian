@@ -1,4 +1,4 @@
-import { ChangeDesc, Text } from '@codemirror/state';
+import { ChangeDesc, EditorSelection, Text } from '@codemirror/state';
 
 export type MathNodeId = string;
 export type DocRevision = number;
@@ -26,7 +26,7 @@ export interface MathNode {
 
 export type MathNodeViewState =
   | { kind: 'collapsed-preview'; revision: DocRevision }
-  | { kind: 'editing-island'; revision: DocRevision; selectionBias?: 'start' | 'end' }
+  | { kind: 'editing-island'; revision: DocRevision }
   | { kind: 'rendering-stale'; revision: DocRevision; previousHtml?: string }
   | { kind: 'render-error'; revision: DocRevision; error: string };
 
@@ -62,12 +62,6 @@ export interface MathSelectionSnapshot {
   head?: number;
 }
 
-export interface MathSelectionRangeSnapshot {
-  from: number;
-  to: number;
-  empty: boolean;
-}
-
 export interface ChangedRegion {
   from: number;
   to: number;
@@ -94,7 +88,9 @@ function scoreNodeReuse(previous: MathNode, nextNode: TypstAstNode): number {
   const overlaps = previous.from < nextNode.to && previous.to > nextNode.from;
   const sameHash = previous.contentHash === nextNode.content_hash;
   const sameSource = previous.source === nextNode.snippet;
-  const distance = Math.abs(previous.from - nextNode.from) + Math.abs(previous.to - nextNode.to);
+  const distance =
+    Math.abs(previous.from - nextNode.from) +
+    Math.abs(previous.to - nextNode.to);
 
   let score = 0;
   if (sameHash) score += 1000;
@@ -151,7 +147,10 @@ export function reconcileMathNodes(
   return { nodes, nextNodeOrdinal: nextOrdinal };
 }
 
-export function collectChangedRegions(changes: ChangeDesc, docLength: number): ChangedRegion[] {
+export function collectChangedRegions(
+  changes: ChangeDesc,
+  docLength: number
+): ChangedRegion[] {
   const regions: ChangedRegion[] = [];
   changes.iterChangedRanges((_fromA, _toA, fromB, toB) => {
     const from = Math.max(0, fromB - 64);
@@ -166,7 +165,10 @@ export function collectChangedRegions(changes: ChangeDesc, docLength: number): C
   return regions;
 }
 
-export function scanMathShellNodes(source: string, regions: readonly ChangedRegion[]): TypstAstNode[] {
+export function scanMathShellNodes(
+  source: string,
+  regions: readonly ChangedRegion[]
+): TypstAstNode[] {
   const shells: TypstAstNode[] = [];
 
   for (const region of regions) {
@@ -191,9 +193,7 @@ export function scanMathShellNodes(source: string, regions: readonly ChangedRegi
       const inner = snippet.slice(1, -1);
       const isBlock =
         inner.includes('\n') ||
-        (inner.length > 0 &&
-          /^\s/.test(inner) &&
-          /\s$/.test(inner));
+        (inner.length > 0 && /^\s/.test(inner) && /\s$/.test(inner));
 
       shells.push({
         range_id: `shell:${openOffset}:${absoluteIndex + 1}`,
@@ -232,49 +232,43 @@ export function mergeShellNodes(
   revision: DocRevision,
   nextNodeOrdinal: number
 ): ReconcileResult {
-  const shellRegionRanges = shellNodes.map((node) => ({ from: node.from, to: node.to }));
-  const preservedNodes = existingNodes.filter((node) =>
-    !shellRegionRanges.some((range) => node.from < range.to && node.to > range.from)
+  const shellRegionRanges = shellNodes.map((node) => ({
+    from: node.from,
+    to: node.to,
+  }));
+  const preservedNodes = existingNodes.filter(
+    (node) =>
+      !shellRegionRanges.some(
+        (range) => node.from < range.to && node.to > range.from
+      )
   );
-  const shellReconciled = reconcileMathNodes(existingNodes, shellNodes, revision, nextNodeOrdinal);
+  const shellReconciled = reconcileMathNodes(
+    existingNodes,
+    shellNodes,
+    revision,
+    nextNodeOrdinal
+  );
 
   return {
-    nodes: [...preservedNodes, ...shellReconciled.nodes].sort((left, right) => left.from - right.from),
+    nodes: [...preservedNodes, ...shellReconciled.nodes].sort(
+      (left, right) => left.from - right.from
+    ),
     nextNodeOrdinal: shellReconciled.nextNodeOrdinal,
   };
 }
 
-// A mapped node source is valid only if both delimiters survived the edit.
-// Typst math always uses `$` on both ends, so a source that lost either
-// delimiter is no longer renderable and must not be shown as a stale widget.
 export function isMathNodeSourceValid(source: string): boolean {
   return source.length >= 2 && source.startsWith('$') && source.endsWith('$');
 }
 
-/**
- * Computes the next set of math nodes after a document change.
- *
- * Maps existing nodes through the changes and unconditionally drops any node
- * whose source delimiters were corrupted by the edit — regardless of the
- * node's prior view state (including `editing-island`).
- *
- * **Why unconditional?**  A node that was `editing-island` still shows raw
- * text, so dropping it is safe.  Keeping it risks a later
- * `transitionEditingIsland` collapsing it to `collapsed-preview`, which would
- * then render stale HTML over now-invalid text (`x$`, `$x`, …) during the
- * Rust AST debounce window — exactly the wrong-preview this function prevents.
- *
- * This is extracted as a pure function so it can be unit-tested without a
- * DOM environment.
- */
 export function computeDocChangedNodes(
   nodes: readonly MathNode[],
   changes: ChangeDesc,
   doc: Text,
   revision: DocRevision
 ): MathNode[] {
-  return mapMathNodesThroughChanges(nodes, changes, doc, revision).filter((node) =>
-    isMathNodeSourceValid(node.source)
+  return mapMathNodesThroughChanges(nodes, changes, doc, revision).filter(
+    (node) => isMathNodeSourceValid(node.source)
   );
 }
 
@@ -305,45 +299,27 @@ export function mapMathNodesThroughChanges(
   return mapped;
 }
 
-export function findMathNodeBySelection(
-  nodes: readonly MathNode[],
-  selectionFrom: number,
-  selectionTo: number,
-  options?: { includeCaretBoundaries?: boolean }
-): MathNode | null {
-  const includeCaretBoundaries = options?.includeCaretBoundaries ?? false;
-
-  for (const node of nodes) {
-    if (selectionFrom === selectionTo) {
-      if (includeCaretBoundaries) {
-        if (selectionFrom >= node.from && selectionFrom <= node.to) return node;
-      } else if (selectionFrom > node.from && selectionFrom < node.to) {
-        return node;
-      }
-      continue;
-    }
-
-    const intersects = selectionFrom < node.to && selectionTo > node.from;
-    if (intersects) return node;
-  }
-
-  return null;
-}
-
-export function selectionWithinNode(
-  node: MathNode,
-  selectionFrom: number,
-  selectionTo: number
-): boolean {
-  return selectionFrom >= node.from && selectionTo <= node.to;
-}
-
 export function selectionTouchesNode(
   node: MathNode,
-  selection: MathSelectionSnapshot,
+  selection: MathSelectionSnapshot | EditorSelection,
   options?: { includeCaretBoundaries?: boolean }
 ): boolean {
   const includeCaretBoundaries = options?.includeCaretBoundaries ?? false;
+
+  if ('ranges' in selection) {
+    return selection.ranges.some((range) =>
+      selectionTouchesNode(
+        node,
+        {
+          from: range.from,
+          to: range.to,
+          empty: range.empty,
+          head: range.head,
+        },
+        options
+      )
+    );
+  }
 
   if (selection.empty) {
     if (includeCaretBoundaries) {
@@ -352,27 +328,7 @@ export function selectionTouchesNode(
     return selection.from > node.from && selection.from < node.to;
   }
 
-  return selection.from < node.to && selection.to > node.from;
-}
-
-export function shouldKeepEditingIsland(
-  node: MathNode,
-  selection: MathSelectionSnapshot,
-  _bias?: 'start' | 'end'
-): boolean {
-  if (!selection.empty) {
-    if (selectionWithinNode(node, selection.from, selection.to)) {
-      return true;
-    }
-    return selectionTouchesNode(node, selection);
-  }
-
-  // Unified boundary semantics: keep editing island for any caret position
-  // within [node.from, node.to] inclusive.  Both edge positions (the opening
-  // and closing delimiter columns) count as "on" the formula source, so the
-  // source remains visible without requiring a specific directional bias.
-  // A caret strictly outside the range (< node.from or > node.to) exits.
-  return selection.from >= node.from && selection.from <= node.to;
+  return selection.from <= node.to && selection.to >= node.from;
 }
 
 export function restoreArchivedEntry(
@@ -380,60 +336,4 @@ export function restoreArchivedEntry(
   node: MathNode
 ): MathArchivedEntry | undefined {
   return archivedEntries.get(node.contentHash);
-}
-
-export function selectionFullyCoversNode(
-  node: MathNode,
-  selection: MathSelectionSnapshot
-): boolean {
-  return !selection.empty && selection.from <= node.from && selection.to >= node.to;
-}
-
-export function selectionPartiallyOverlapsNode(
-  node: MathNode,
-  selection: MathSelectionSnapshot
-): boolean {
-  if (selection.empty) return false;
-  const overlaps = selection.from < node.to && selection.to > node.from;
-  return overlaps && !selectionFullyCoversNode(node, selection) && !selectionWithinNode(node, selection.from, selection.to);
-}
-
-export function collectSelectionRevealNodeIds(
-  nodes: readonly MathNode[],
-  selection: MathSelectionSnapshot | readonly MathSelectionRangeSnapshot[],
-  editingNodeId: string | null
-): Set<string> {
-  const selectionRanges = Array.isArray(selection) ? selection : [selection];
-  const revealedNodeIds = new Set<string>();
-
-  for (const selectionRange of selectionRanges) {
-    for (const node of nodes) {
-      if (node.id === editingNodeId) continue;
-
-      if (
-        selectionRange.empty &&
-        selectionRange.from >= node.from &&
-        selectionRange.from <= node.to
-      ) {
-        revealedNodeIds.add(node.id);
-        continue;
-      }
-
-      if (selectionPartiallyOverlapsNode(node, selectionRange)) {
-        revealedNodeIds.add(node.id);
-        continue;
-      }
-
-      if (
-        !selectionRange.empty &&
-        selectionRange.from >= node.from &&
-        selectionRange.to <= node.to &&
-        !selectionFullyCoversNode(node, selectionRange)
-      ) {
-        revealedNodeIds.add(node.id);
-      }
-    }
-  }
-
-  return revealedNodeIds;
 }
