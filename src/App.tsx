@@ -11,10 +11,11 @@ import { $typst } from "@myriaddreamin/typst.ts";
 import compilerWasmUrl from "@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm?url";
 import rendererWasmUrl from "@myriaddreamin/typst-ts-renderer/pkg/typst_ts_renderer_bg.wasm?url";
 
-const TYPST_TEXT_FONT = "Libertinus Serif";
+const TYPST_TEXT_FONT = "Source Serif 4";
 const TYPST_MATH_FONT = "Libertinus Math";
-const EDITOR_FONT_SIZE_PT = 20;
+const EDITOR_FONT_SIZE_PT = 18;
 const EDITOR_LINE_HEIGHT = 1.5;
+const EDITOR_FONT_WEIGHT = 100;
 const APP_BACKGROUND = "#1f2430";
 const APP_FOREGROUND = "#d6deeb";
 
@@ -239,6 +240,7 @@ export default function App() {
   .cm-gutterElement {
     font-family: "${TYPST_TEXT_FONT}", "STIX Two Text", serif !important;
     font-size: ${EDITOR_FONT_SIZE_PT}pt !important;
+    font-weight: ${EDITOR_FONT_WEIGHT} !important;
     line-height: ${EDITOR_LINE_HEIGHT} !important;
     color: ${APP_FOREGROUND};
   }
