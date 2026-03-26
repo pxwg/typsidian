@@ -1486,7 +1486,8 @@ function createDollarAutoPairKeymap(): Extension {
               sr.anchor === sr.head
                 ? EditorSelection.cursor(sr.anchor)
                 : EditorSelection.range(sr.anchor, sr.head)
-            )
+            ),
+            state.selection.mainIndex
           ),
         });
         return true;

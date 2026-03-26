@@ -581,10 +581,27 @@ export function computeDollarAutoPairEdits(
         const pos = range.from + offset + 1;
         selectionRanges.push({ anchor: pos, head: pos });
       } else {
-        changes.push({ from: range.from, to: range.from, insert: '$$' });
-        const pos = range.from + offset + 1;
-        selectionRanges.push({ anchor: pos, head: pos });
-        offset += 2;
+        // Count backslashes immediately before the cursor to detect escaped `\$`.
+        // An odd number of consecutive backslashes means the `$` is escaped;
+        // insert a single `$` and fall through without auto-pairing.
+        let backslashCount = 0;
+        let checkPos = range.from - 1;
+        while (checkPos >= 0 && doc.sliceString(checkPos, checkPos + 1) === '\\') {
+          backslashCount++;
+          checkPos--;
+        }
+        const isEscaped = backslashCount % 2 === 1;
+        if (isEscaped) {
+          changes.push({ from: range.from, to: range.from, insert: '$' });
+          const pos = range.from + offset + 1;
+          selectionRanges.push({ anchor: pos, head: pos });
+          offset += 1;
+        } else {
+          changes.push({ from: range.from, to: range.from, insert: '$$' });
+          const pos = range.from + offset + 1;
+          selectionRanges.push({ anchor: pos, head: pos });
+          offset += 2;
+        }
       }
     } else {
       const selLen = range.to - range.from;

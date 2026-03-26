@@ -132,3 +132,44 @@ test('multi-cursor selections — offsets across multiple wrap operations', () =
     { anchor: 9, head: 14 },
   ]);
 });
+
+test('escaped dollar (\\$) — inserts single $ without auto-pairing', () => {
+  // User typed '\' then '$': cursor is at position 1 (after backslash).
+  // The $ is escaped, so only a single $ should be inserted.
+  const d = doc('\\');
+  const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [cursor(1)]);
+  assert.deepEqual(changes, [{ from: 1, to: 1, insert: '$' }]);
+  assert.deepEqual(selectionRanges, [{ anchor: 2, head: 2 }]);
+});
+
+test('double backslash before $ — not escaped, inserts $$', () => {
+  // \\ followed by $ — two backslashes cancel each other; the $ is not escaped.
+  const d = doc('\\\\');
+  const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [cursor(2)]);
+  assert.deepEqual(changes, [{ from: 2, to: 2, insert: '$$' }]);
+  assert.deepEqual(selectionRanges, [{ anchor: 3, head: 3 }]);
+});
+
+test('triple backslash before $ — escaped, inserts single $', () => {
+  // \\\ followed by $ — three backslashes (odd), so $ is escaped.
+  const d = doc('\\\\\\');
+  const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [cursor(3)]);
+  assert.deepEqual(changes, [{ from: 3, to: 3, insert: '$' }]);
+  assert.deepEqual(selectionRanges, [{ anchor: 4, head: 4 }]);
+});
+
+test('multi-cursor — escaped and non-escaped mix has correct offsets', () => {
+  // Doc: '\\ abc', cursor at 1 (after \, escaped) and cursor at 5 (after space, not escaped)
+  // Range 0: escaped → insert single $ at 1; offset becomes 1; cursor at 1+0+1=2
+  // Range 1: not escaped → insert $$ at 5; offset was 1; cursor at 5+1+1=7; offset→3
+  const d = doc('\\ abc');
+  const { changes, selectionRanges } = computeDollarAutoPairEdits(d, [cursor(1), cursor(5)]);
+  assert.deepEqual(changes, [
+    { from: 1, to: 1, insert: '$' },
+    { from: 5, to: 5, insert: '$$' },
+  ]);
+  assert.deepEqual(selectionRanges, [
+    { anchor: 2, head: 2 },
+    { anchor: 7, head: 7 },
+  ]);
+});
