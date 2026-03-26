@@ -3,25 +3,38 @@ import {
   DecorationSet,
   EditorView,
   ViewPlugin,
-  WidgetType,
   ViewUpdate,
+  WidgetType,
 } from '@codemirror/view';
 import {
+  EditorSelection,
   EditorState,
   Extension,
   RangeSetBuilder,
   StateEffect,
   StateField,
 } from '@codemirror/state';
+import {
+  collectChangedRegions,
+  collectSelectionRevealNodeIds,
+  DocRevision,
+  findMathNodeBySelection,
+  mapMathNodesThroughChanges,
+  MathNode,
+  MathArchivedEntry,
+  MathSelectionSnapshot,
+  MathNodeViewState,
+  MathRenderRecord,
+  mergeShellNodes,
+  reconcileMathNodes,
+  RenderTicket,
+  restoreArchivedEntry,
+  scanMathShellNodes,
+  shouldKeepEditingIsland,
+  TypstAstNode,
+} from './mathPreviewModel';
 
-export interface TypstAstNode {
-  id: string;
-  type: string;
-  from: number;
-  to: number;
-  snippet: string;
-  is_block: boolean;
-}
+export type { TypstAstNode } from './mathPreviewModel';
 
 export interface TypstParseAPI {
   parse(source: string): Promise<TypstAstNode[]>;
@@ -38,15 +51,43 @@ export interface TypstRenderContext {
   fontSizePx: number;
 }
 
-interface RenderedMathEntry {
-  key: string;
-  html: string;
+interface RenderedMathUpdate {
+  ticket: RenderTicket;
+  html?: string;
+  error?: string;
 }
 
-interface RenderedMathUpdate {
-  nodeId: string;
-  key: string;
-  html: string;
+type MathIntent =
+  | { type: 'enter'; nodeId: string; selection?: EditorSelection }
+  | { type: 'leave'; nodeId: string }
+  | { type: 'leave-current' };
+
+interface MathPreviewState {
+  docRevision: DocRevision;
+  nextNodeOrdinal: number;
+  nodes: MathNode[];
+  viewStates: Map<string, MathNodeViewState>;
+  renderRecords: Map<string, MathRenderRecord>;
+  archivedEntries: Map<string, MathArchivedEntry>;
+  editingNodeId: string | null;
+  selectionRevealNodeIds: Set<string>;
+  compositionNodeId: string | null;
+  pendingCompositionExitNodeId: string | null;
+}
+
+function createEmptyMathPreviewState(): MathPreviewState {
+  return {
+    docRevision: 0,
+    nextNodeOrdinal: 1,
+    nodes: [],
+    viewStates: new Map(),
+    renderRecords: new Map(),
+    archivedEntries: new Map(),
+    editingNodeId: null,
+    selectionRevealNodeIds: new Set(),
+    compositionNodeId: null,
+    pendingCompositionExitNodeId: null,
+  };
 }
 
 function parseCssPixelValue(value: string, fallback: number): number {
@@ -64,164 +105,550 @@ function measureEditorMetrics(host: HTMLElement): TypstRenderContext {
   };
 }
 
-const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
-const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
-
-const typstNodesField = StateField.define<TypstAstNode[]>({
-  create() {
-    return [];
-  },
-  update(value, tr) {
-    for (const e of tr.effects) {
-      if (e.is(setParsedNodesEffect)) return e.value;
-    }
-    if (!tr.docChanged) return value;
-
-    const mapped: TypstAstNode[] = [];
-    for (const node of value) {
-      let dominated = false;
-      tr.changes.iterChangedRanges((fromA, toA) => {
-        if (fromA < node.to && toA > node.from) dominated = true;
-      });
-      if (dominated) continue;
-
-      const newFrom = tr.changes.mapPos(node.from, 1);
-      const newTo = tr.changes.mapPos(node.to, -1);
-      if (newFrom >= newTo || newTo > tr.state.doc.length) continue;
-
-      mapped.push({ ...node, from: newFrom, to: newTo });
-    }
-    return mapped;
-  },
-});
-
-const renderedMathField = StateField.define<Map<string, RenderedMathEntry>>({
-  create() {
-    return new Map();
-  },
-  update(value, tr) {
-    let next = value;
-
-    for (const e of tr.effects) {
-      if (e.is(setParsedNodesEffect)) {
-        const activeIds = new Set(e.value.map((node) => node.id));
-        next = new Map(
-          [...next].filter(([nodeId]) => activeIds.has(nodeId))
-        );
-      }
-    }
-
-    for (const e of tr.effects) {
-      if (e.is(setRenderedMathEffect)) {
-        if (next === value) next = new Map(next);
-        for (const update of e.value) {
-          next.set(update.nodeId, {
-            key: update.key,
-            html: update.html,
-          });
-        }
-      }
-    }
-
-    return next;
-  },
-});
-
-function findActiveMathNode(
-  state: EditorState,
-  nodes: readonly TypstAstNode[],
-  preferredId: string | null
-): string | null {
-  const main = state.selection.main;
-
-  const matchesSelection = (node: TypstAstNode) => {
-    if (main.empty) {
-      return main.head >= node.from && main.head <= node.to;
-    }
-    return main.from >= node.from && main.to <= node.to;
-  };
-
-  if (preferredId != null) {
-    const preferred = nodes.find((node) => node.id === preferredId);
-    if (preferred && matchesSelection(preferred)) return preferred.id;
-  }
-
-  const matched = nodes.find(matchesSelection);
-  return matched?.id ?? null;
+function renderContextHash(context: TypstRenderContext): string {
+  return `${context.cssColor}:${Number(context.fontSizePx.toFixed(3))}`;
 }
 
-const activeMathNodeField = StateField.define<string | null>({
-  create(state) {
-    const nodes = state.field(typstNodesField, false) ?? [];
-    return findActiveMathNode(state, nodes, null);
+const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
+const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
+const applyMathIntentEffect = StateEffect.define<MathIntent>();
+const setCompositionStateEffect = StateEffect.define<{
+  compositionNodeId?: string | null;
+  pendingCompositionExitNodeId?: string | null;
+}>();
+
+function getNodeById(nodes: readonly MathNode[], nodeId: string | null): MathNode | null {
+  if (nodeId == null) return null;
+  return nodes.find((node) => node.id === nodeId) ?? null;
+}
+
+function getCollapsedViewState(node: MathNode): MathNodeViewState {
+  return { kind: 'collapsed-preview', revision: node.revision };
+}
+
+function getStaleViewState(node: MathNode, previousHtml?: string): MathNodeViewState {
+  return { kind: 'rendering-stale', revision: node.revision, previousHtml };
+}
+
+function getEditingViewState(
+  node: MathNode,
+  selection: EditorSelection | null,
+  bias?: 'start' | 'end'
+): MathNodeViewState {
+  if (bias != null) {
+    return { kind: 'editing-island', revision: node.revision, selectionBias: bias };
+  }
+
+  const main = selection?.main;
+  if (main != null) {
+    if (main.head <= node.from) {
+      return { kind: 'editing-island', revision: node.revision, selectionBias: 'start' };
+    }
+    if (main.head >= node.to) {
+      return { kind: 'editing-island', revision: node.revision, selectionBias: 'end' };
+    }
+  }
+
+  return { kind: 'editing-island', revision: node.revision };
+}
+
+function getInteriorSelectionAnchor(
+  node: MathNode,
+  direction: 'forward' | 'backward' = 'forward'
+): number {
+  if (node.to - node.from <= 1) {
+    return node.from;
+  }
+
+  return direction === 'forward' ? node.from + 1 : node.to - 1;
+}
+
+function toSelectionSnapshot(selection: EditorSelection): MathSelectionSnapshot {
+  const main = selection.main;
+  return {
+    from: main.from,
+    to: main.to,
+    empty: main.empty,
+    head: main.head,
+  };
+}
+
+function toSelectionRangeSnapshots(selection: EditorSelection): MathSelectionSnapshot[] {
+  return selection.ranges.map((range) => ({
+    from: range.from,
+    to: range.to,
+    empty: range.empty,
+    head: range.head,
+  }));
+}
+
+function applyMathIntent(
+  previewState: MathPreviewState,
+  intent: MathIntent,
+  fallbackSelection: EditorSelection
+): MathPreviewState {
+  if (intent.type === 'leave-current') {
+    if (previewState.editingNodeId == null) return previewState;
+    const currentNode = getNodeById(previewState.nodes, previewState.editingNodeId);
+    if (currentNode == null) return { ...previewState, editingNodeId: null };
+
+    const viewStates = new Map(previewState.viewStates);
+    viewStates.set(currentNode.id, getCollapsedViewState(currentNode));
+    return {
+      ...previewState,
+      viewStates,
+      editingNodeId: null,
+      pendingCompositionExitNodeId: null,
+    };
+  }
+
+  const node = getNodeById(previewState.nodes, intent.nodeId);
+  if (node == null) return previewState;
+
+  const viewStates = new Map(previewState.viewStates);
+
+  if (intent.type === 'leave') {
+    viewStates.set(node.id, getCollapsedViewState(node));
+    return {
+      ...previewState,
+      viewStates,
+      editingNodeId: previewState.editingNodeId === node.id ? null : previewState.editingNodeId,
+    };
+  }
+
+  if (previewState.editingNodeId != null && previewState.editingNodeId !== node.id) {
+    const currentEditingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
+    if (currentEditingNode != null) {
+      viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
+    }
+  }
+
+  viewStates.set(
+    node.id,
+    getEditingViewState(node, intent.selection ?? fallbackSelection)
+  );
+
+  return {
+    ...previewState,
+    viewStates,
+    editingNodeId: node.id,
+    pendingCompositionExitNodeId: null,
+  };
+}
+
+function updateArchivedEntries(
+  archivedEntries: ReadonlyMap<string, MathArchivedEntry>,
+  previousState: MathPreviewState,
+  nextNodes: readonly MathNode[]
+): Map<string, MathArchivedEntry> {
+  const nextArchivedEntries = new Map(archivedEntries);
+  const activeIds = new Set(nextNodes.map((node) => node.id));
+
+  for (const node of previousState.nodes) {
+    if (activeIds.has(node.id)) continue;
+
+    nextArchivedEntries.set(node.contentHash, {
+      viewState: previousState.viewStates.get(node.id),
+      renderRecord: previousState.renderRecords.get(node.id),
+    });
+  }
+
+  return nextArchivedEntries;
+}
+
+function reconcileViewState(
+  previousState: MathPreviewState,
+  nextNodes: readonly MathNode[],
+  selection: EditorSelection
+): Pick<MathPreviewState, 'viewStates' | 'renderRecords' | 'editingNodeId'> {
+  const nextViewStates = new Map<string, MathNodeViewState>();
+  const nextRenderRecords = new Map<string, MathRenderRecord>();
+  const selectionSnapshot = toSelectionSnapshot(selection);
+
+  for (const node of nextNodes) {
+    const previousViewState = previousState.viewStates.get(node.id);
+    if (previousViewState?.kind === 'editing-island') {
+      nextViewStates.set(node.id, { ...previousViewState, revision: node.revision });
+    } else if (previousViewState?.kind === 'render-error') {
+      nextViewStates.set(node.id, { ...previousViewState, revision: node.revision });
+    } else {
+      const archivedEntry = restoreArchivedEntry(previousState.archivedEntries, node);
+      const previousHtml =
+        previousState.renderRecords.get(node.id)?.html ?? archivedEntry?.renderRecord?.html;
+      nextViewStates.set(node.id, getStaleViewState(node, previousHtml));
+
+      if (
+        archivedEntry?.viewState?.kind === 'editing-island' &&
+        selectionSnapshot.from >= node.from &&
+        selectionSnapshot.to <= node.to
+      ) {
+        nextViewStates.set(node.id, {
+          ...archivedEntry.viewState,
+          revision: node.revision,
+        });
+      } else if (archivedEntry?.viewState?.kind === 'render-error') {
+        nextViewStates.set(node.id, {
+          ...archivedEntry.viewState,
+          revision: node.revision,
+        });
+      }
+    }
+
+    const previousRenderRecord =
+      previousState.renderRecords.get(node.id) ??
+      restoreArchivedEntry(previousState.archivedEntries, node)?.renderRecord;
+    if (previousRenderRecord?.sourceHash === node.contentHash) {
+      nextRenderRecords.set(node.id, previousRenderRecord);
+      if (nextViewStates.get(node.id)?.kind !== 'editing-island') {
+        nextViewStates.set(node.id, getCollapsedViewState(node));
+      }
+    }
+  }
+
+  const editingNode = getNodeById(nextNodes, previousState.editingNodeId);
+
+  return {
+    viewStates: nextViewStates,
+    renderRecords: nextRenderRecords,
+    editingNodeId: editingNode?.id ?? null,
+  };
+}
+
+function transitionEditingIsland(
+  previewState: MathPreviewState,
+  selection: EditorSelection
+): MathPreviewState {
+  const selectionSnapshot = toSelectionSnapshot(selection);
+  const selectionRangeSnapshots = toSelectionRangeSnapshots(selection);
+  const selectionRevealNodeIds = collectSelectionRevealNodeIds(
+    previewState.nodes,
+    selectionRangeSnapshots,
+    previewState.editingNodeId
+  );
+  const currentEditingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
+
+  if (selection.ranges.length > 1) {
+    if (currentEditingNode == null) {
+      if (
+        selectionRevealNodeIds.size === previewState.selectionRevealNodeIds.size &&
+        [...selectionRevealNodeIds].every((nodeId) =>
+          previewState.selectionRevealNodeIds.has(nodeId)
+        )
+      ) {
+        return previewState;
+      }
+      return {
+        ...previewState,
+        selectionRevealNodeIds,
+      };
+    }
+
+    const viewStates = new Map(previewState.viewStates);
+    viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
+    return {
+      ...previewState,
+      viewStates,
+      editingNodeId: null,
+      selectionRevealNodeIds,
+      pendingCompositionExitNodeId: null,
+    };
+  }
+
+  if (currentEditingNode != null) {
+    const currentEditingState = previewState.viewStates.get(currentEditingNode.id);
+    let staysActive = shouldKeepEditingIsland(
+      currentEditingNode,
+      selectionSnapshot,
+      currentEditingState?.kind === 'editing-island'
+        ? currentEditingState.selectionBias
+        : undefined
+    );
+
+    if (
+      !staysActive &&
+      previewState.pendingCompositionExitNodeId === currentEditingNode.id
+    ) {
+      staysActive = true;
+    }
+
+    if (staysActive) {
+      const viewStates = new Map(previewState.viewStates);
+      viewStates.set(currentEditingNode.id, getEditingViewState(currentEditingNode, selection));
+      return {
+        ...previewState,
+        viewStates,
+        editingNodeId: currentEditingNode.id,
+        selectionRevealNodeIds,
+        pendingCompositionExitNodeId:
+          previewState.pendingCompositionExitNodeId === currentEditingNode.id
+            ? null
+            : previewState.pendingCompositionExitNodeId,
+      };
+    }
+
+    const viewStates = new Map(previewState.viewStates);
+    viewStates.set(currentEditingNode.id, getCollapsedViewState(currentEditingNode));
+
+    return {
+      ...previewState,
+      viewStates,
+      editingNodeId: null,
+      selectionRevealNodeIds,
+      pendingCompositionExitNodeId: null,
+    };
+  }
+
+  if (
+    selectionRevealNodeIds.size !== previewState.selectionRevealNodeIds.size ||
+    [...selectionRevealNodeIds].some((nodeId) => !previewState.selectionRevealNodeIds.has(nodeId))
+  ) {
+    if (selectionRevealNodeIds.size === 0 && previewState.selectionRevealNodeIds.size === 0) {
+      return previewState;
+    }
+    return {
+      ...previewState,
+      selectionRevealNodeIds,
+    };
+  }
+
+  return previewState;
+}
+
+function findNodeAtCaretBoundary(
+  nodes: readonly MathNode[],
+  pos: number,
+  side: 'start' | 'end'
+): MathNode | null {
+  return (
+    nodes.find((node) => (side === 'start' ? node.from === pos : node.to === pos)) ?? null
+  );
+}
+
+function findNodeForDirectionalEntry(
+  state: EditorState,
+  nodes: readonly MathNode[],
+  pos: number,
+  direction: 'forward' | 'backward'
+): { node: MathNode; anchor: number } | null {
+  if (direction === 'forward') {
+    for (const node of nodes) {
+      if (node.from < pos) continue;
+      const gap = state.doc.sliceString(pos, node.from);
+      if (/^\s*$/.test(gap)) {
+        return { node, anchor: getInteriorSelectionAnchor(node, 'forward') };
+      }
+      break;
+    }
+    return null;
+  }
+
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const node = nodes[index];
+    if (node.to > pos) continue;
+    const gap = state.doc.sliceString(node.to, pos);
+    if (/^\s*$/.test(gap)) {
+      return { node, anchor: getInteriorSelectionAnchor(node, 'backward') };
+    }
+    break;
+  }
+
+  return null;
+}
+
+const mathPreviewStateField = StateField.define<MathPreviewState>({
+  create() {
+    return createEmptyMathPreviewState();
   },
   update(value, tr) {
-    const nodes = tr.state.field(typstNodesField, false) ?? [];
-    return findActiveMathNode(tr.state, nodes, value);
+    let nextState = value;
+
+    if (tr.docChanged) {
+      const docRevision = value.docRevision + 1;
+      const mappedNodes = mapMathNodesThroughChanges(
+        value.nodes,
+        tr.changes,
+        tr.state.doc,
+        docRevision
+      );
+      const changedRegions = collectChangedRegions(tr.changes, tr.state.doc.length);
+      const shellNodes = scanMathShellNodes(tr.state.doc.toString(), changedRegions);
+      const mergedShellState = mergeShellNodes(
+        mappedNodes,
+        shellNodes,
+        docRevision,
+        value.nextNodeOrdinal
+      );
+      const nextViewStates = new Map<string, MathNodeViewState>();
+
+      for (const node of mergedShellState.nodes) {
+        const currentViewState = value.viewStates.get(node.id);
+        if (currentViewState?.kind === 'editing-island') {
+          nextViewStates.set(node.id, { ...currentViewState, revision: docRevision });
+          continue;
+        }
+
+        const previousHtml = value.renderRecords.get(node.id)?.html;
+        nextViewStates.set(node.id, getStaleViewState(node, previousHtml));
+      }
+
+      nextState = {
+        ...value,
+        docRevision,
+        nodes: mergedShellState.nodes,
+        nextNodeOrdinal: mergedShellState.nextNodeOrdinal,
+        viewStates: nextViewStates,
+        archivedEntries: updateArchivedEntries(
+          value.archivedEntries,
+          value,
+          mergedShellState.nodes
+        ),
+      };
+    }
+
+    for (const effect of tr.effects) {
+      if (effect.is(setCompositionStateEffect)) {
+        nextState = {
+          ...nextState,
+          compositionNodeId:
+            effect.value.compositionNodeId !== undefined
+              ? effect.value.compositionNodeId
+              : nextState.compositionNodeId,
+          pendingCompositionExitNodeId:
+            effect.value.pendingCompositionExitNodeId !== undefined
+              ? effect.value.pendingCompositionExitNodeId
+              : nextState.pendingCompositionExitNodeId,
+        };
+        continue;
+      }
+
+      if (effect.is(setParsedNodesEffect)) {
+        const reconciled = reconcileMathNodes(
+          nextState.nodes,
+          effect.value,
+          nextState.docRevision,
+          nextState.nextNodeOrdinal
+        );
+        const archivedEntries = updateArchivedEntries(
+          nextState.archivedEntries,
+          nextState,
+          reconciled.nodes
+        );
+        const reconciledState = reconcileViewState(
+          { ...nextState, archivedEntries },
+          reconciled.nodes,
+          tr.state.selection
+        );
+        nextState = {
+          ...nextState,
+          nodes: reconciled.nodes,
+          nextNodeOrdinal: reconciled.nextNodeOrdinal,
+          archivedEntries,
+          ...reconciledState,
+        };
+        continue;
+      }
+
+      if (effect.is(setRenderedMathEffect)) {
+        let renderRecords = nextState.renderRecords;
+        let viewStates = nextState.viewStates;
+
+        for (const update of effect.value) {
+          const node = getNodeById(nextState.nodes, update.ticket.nodeId);
+          if (node == null) continue;
+          if (node.revision !== update.ticket.docRevision) continue;
+          if (node.contentHash !== update.ticket.sourceHash) continue;
+          if (nextState.viewStates.get(node.id)?.kind === 'editing-island') continue;
+
+          if (renderRecords === nextState.renderRecords) {
+            renderRecords = new Map(renderRecords);
+          }
+          if (viewStates === nextState.viewStates) {
+            viewStates = new Map(viewStates);
+          }
+
+          if (update.error != null) {
+            viewStates.set(node.id, {
+              kind: 'render-error',
+              revision: node.revision,
+              error: update.error,
+            });
+            continue;
+          }
+
+          if (update.html == null) continue;
+
+          renderRecords.set(node.id, {
+            nodeId: node.id,
+            sourceHash: node.contentHash,
+            html: update.html,
+          });
+          viewStates.set(node.id, getCollapsedViewState(node));
+        }
+
+        nextState = {
+          ...nextState,
+          renderRecords,
+          viewStates,
+        };
+        continue;
+      }
+
+      if (effect.is(applyMathIntentEffect)) {
+        nextState = applyMathIntent(nextState, effect.value, tr.state.selection);
+      }
+    }
+
+    if (tr.docChanged || tr.selection) {
+      nextState = transitionEditingIsland(nextState, tr.state.selection);
+    }
+
+    return nextState;
   },
 });
 
 class MathWidget extends WidgetType {
   constructor(
-    readonly node: TypstAstNode,
-    readonly isMultiLine: boolean,
-    readonly html: string
+    readonly node: MathNode,
+    readonly html: string,
+    readonly isBlock: boolean
   ) {
     super();
   }
 
   eq(other: MathWidget) {
     return (
-      this.node.snippet === other.node.snippet &&
-      this.isMultiLine === other.isMultiLine &&
-      this.html === other.html
+      this.node.id === other.node.id &&
+      this.node.contentHash === other.node.contentHash &&
+      this.html === other.html &&
+      this.isBlock === other.isBlock
     );
   }
 
   toDOM(view: EditorView) {
-    const el = document.createElement(this.isMultiLine ? 'div' : 'span');
-    el.className = 'cm-typst-math-wrapper';
-    el.style.display = this.isMultiLine ? 'block' : 'inline-block';
-    el.style.cursor = 'text';
-    el.style.userSelect = 'none';
-    if (!this.isMultiLine) {
-      el.dataset.inlineMath = 'true';
-    }
+    const element = document.createElement(this.isBlock ? 'div' : 'span');
+    element.className = this.isBlock
+      ? 'cm-typst-math-wrapper cm-typst-block-preview'
+      : 'cm-typst-math-wrapper cm-typst-inline-preview';
+    element.style.cursor = 'text';
+    element.style.userSelect = 'none';
+    element.innerHTML = this.html;
 
-    if (this.isMultiLine) {
-      el.style.margin = '0';
-      el.style.textAlign = 'center';
-    } else {
-      el.style.margin = '0 2px';
-    }
-    el.innerHTML = this.html;
-
-    el.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      const pos = view.posAtDOM(el);
+    element.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+      const anchor = getInteriorSelectionAnchor(this.node, 'forward');
       view.dispatch({
-        selection: { anchor: pos },
+        selection: { anchor },
+        effects: applyMathIntentEffect.of({
+          type: 'enter',
+          nodeId: this.node.id,
+          selection: EditorSelection.single(anchor),
+        }),
         scrollIntoView: true,
       });
       view.focus();
     });
 
-    return el;
-  }
-
-  coordsAt(dom: HTMLElement, _pos: number, side: number) {
-    if (this.isMultiLine) return null;
-
-    const box = dom.querySelector<HTMLElement>('.typst-inline-math') ?? dom;
-    const rect = box.getBoundingClientRect();
-    const x = side < 0 ? rect.left : rect.right;
-
-    return {
-      left: x,
-      right: x,
-      top: rect.top,
-      bottom: rect.bottom,
-    };
+    return element;
   }
 
   ignoreEvent() {
@@ -237,74 +664,61 @@ function placeholderHtml(isBlock: boolean): string {
   return '<span class="typst-inline-math" style="color: inherit; font: inherit; opacity: 0.5;">...</span>';
 }
 
-function makeRenderKey(
-  node: TypstAstNode,
-  isBlock: boolean,
-  context: TypstRenderContext
-): string {
-  return [
-    isBlock ? 'block' : 'inline',
-    context.cssColor,
-    Number(context.fontSizePx.toFixed(3)),
-    node.snippet,
-  ].join(':');
-}
+function renderHtmlForNode(previewState: MathPreviewState, node: MathNode): string {
+  const renderRecord = previewState.renderRecords.get(node.id);
+  const viewState = previewState.viewStates.get(node.id);
 
-function isBlockMathNode(state: EditorState, node: TypstAstNode): boolean {
-  const startLine = state.doc.lineAt(node.from);
-  const endLine = state.doc.lineAt(node.to);
-  return startLine.number !== endLine.number || node.is_block;
-}
+  if (viewState?.kind === 'rendering-stale' && viewState.previousHtml != null) {
+    return viewState.previousHtml;
+  }
 
-function isNodeInEditMode(state: EditorState, node: TypstAstNode): boolean {
-  return state.field(activeMathNodeField, false) === node.id;
+  if (viewState?.kind === 'render-error') {
+    return `<span style="color: #ef4444; border: 1px dashed #ef4444; padding: 2px 4px;">${viewState.error}</span>`;
+  }
+
+  return renderRecord?.html ?? placeholderHtml(node.displayMode === 'block');
 }
 
 function buildMathDecorations(
   state: EditorState,
   mode: 'inline' | 'block'
 ): DecorationSet {
-  const nodes = state.field(typstNodesField, false) ?? [];
-  const renderedMath = state.field(renderedMathField, false);
+  const previewState = state.field(mathPreviewStateField);
   const builder = new RangeSetBuilder<Decoration>();
   let lastTo = -1;
 
-  const sortedNodes = [...nodes].sort((a, b) => a.from - b.from);
-
-  for (const node of sortedNodes) {
+  for (const node of previewState.nodes) {
     if (node.to > state.doc.length) continue;
     if (node.from < lastTo) continue;
-    if (isNodeInEditMode(state, node)) {
+    if (node.displayMode !== mode) continue;
+
+    const viewState = previewState.viewStates.get(node.id);
+    if (
+      viewState?.kind === 'editing-island' ||
+      previewState.selectionRevealNodeIds.has(node.id)
+    ) {
       lastTo = node.to;
       continue;
     }
 
-    const isBlock = isBlockMathNode(state, node);
-    if (mode === 'block' ? !isBlock : isBlock) {
-      lastTo = node.to;
-      continue;
-    }
+    const html = renderHtmlForNode(previewState, node);
 
-    if (isBlock) {
-      const html =
-        renderedMath?.get(node.id)?.html ?? placeholderHtml(true);
+    if (node.displayMode === 'block') {
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
-          widget: new MathWidget(node, true, html),
+          widget: new MathWidget(node, html, true),
           block: true,
           inclusive: false,
         })
       );
     } else {
-      const html =
-        renderedMath?.get(node.id)?.html ?? placeholderHtml(false);
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
-          widget: new MathWidget(node, false, html),
+          widget: new MathWidget(node, html, false),
           inclusive: false,
         })
       );
@@ -321,26 +735,36 @@ function createParseScheduler(api: TypstParseAPI): Extension {
     class {
       private timer: number | null = null;
       private parseSerial = 0;
+
       constructor(readonly view: EditorView) {
         this.scheduleParse();
       }
+
       update(update: ViewUpdate) {
-        if (update.docChanged) this.scheduleParse();
+        if (update.docChanged) {
+          this.scheduleParse();
+        }
       }
+
       destroy() {
-        if (this.timer != null) window.clearTimeout(this.timer);
+        if (this.timer != null) {
+          window.clearTimeout(this.timer);
+        }
       }
+
       private scheduleParse() {
-        if (this.timer != null) window.clearTimeout(this.timer);
+        if (this.timer != null) {
+          window.clearTimeout(this.timer);
+        }
+
         const serial = ++this.parseSerial;
         const source = this.view.state.doc.toString();
         this.timer = window.setTimeout(async () => {
           try {
             const nodes = await api.parse(source);
             if (serial !== this.parseSerial) return;
-            if (this.view.state.doc.toString() === source) {
-              this.view.dispatch({ effects: setParsedNodesEffect.of(nodes) });
-            }
+            if (this.view.state.doc.toString() !== source) return;
+            this.view.dispatch({ effects: setParsedNodesEffect.of(nodes) });
           } catch (error) {
             console.error('Typst parse error:', error);
           }
@@ -348,6 +772,10 @@ function createParseScheduler(api: TypstParseAPI): Extension {
       }
     }
   );
+}
+
+function isNodeVisible(view: EditorView, node: MathNode): boolean {
+  return view.visibleRanges.some((range) => node.from < range.to && node.to > range.from);
 }
 
 function createRenderScheduler(api: TypstParseAPI): Extension {
@@ -365,10 +793,8 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
           update.selectionSet ||
           update.viewportChanged ||
           update.geometryChanged ||
-          update.startState.field(typstNodesField, false) !==
-            update.state.field(typstNodesField, false) ||
-          update.startState.field(renderedMathField) !==
-            update.state.field(renderedMathField)
+          update.startState.field(mathPreviewStateField) !==
+            update.state.field(mathPreviewStateField)
         ) {
           this.scheduleRender();
         }
@@ -379,44 +805,48 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
       }
 
       private scheduleRender() {
-        const state = this.view.state;
-        const nodes = state.field(typstNodesField, false) ?? [];
-        const renderedMath = state.field(renderedMathField);
+        const previewState = this.view.state.field(mathPreviewStateField);
         const renderContext = measureEditorMetrics(this.view.dom);
+        const contextHash = renderContextHash(renderContext);
 
-        for (const node of nodes) {
-          if (isNodeInEditMode(state, node)) continue;
+        for (const node of previewState.nodes) {
+          if (!isNodeVisible(this.view, node)) continue;
+          if (previewState.viewStates.get(node.id)?.kind === 'editing-island') continue;
 
-          const isBlock = isBlockMathNode(state, node);
-          const key = makeRenderKey(node, isBlock, renderContext);
-          const rendered = renderedMath.get(node.id);
+          const renderRecord = previewState.renderRecords.get(node.id);
+          if (renderRecord?.sourceHash === node.contentHash) continue;
 
-          if (rendered?.key === key) continue;
-          if (this.pending.get(node.id) === key) continue;
+          const ticket: RenderTicket = {
+            nodeId: node.id,
+            docRevision: node.revision,
+            sourceHash: node.contentHash,
+            contextHash,
+          };
+          const pendingKey = JSON.stringify(ticket);
 
-          this.pending.set(node.id, key);
+          if (this.pending.get(node.id) === pendingKey) continue;
+          this.pending.set(node.id, pendingKey);
 
           api
-            .renderMath(node.snippet, isBlock, renderContext)
+            .renderMath(node.source, node.displayMode === 'block', renderContext)
             .then((html) => {
               if (!this.view.dom.isConnected) return;
-              if (this.pending.get(node.id) !== key) return;
+              if (this.pending.get(node.id) !== pendingKey) return;
               this.pending.delete(node.id);
 
-              const currentNodes =
-                this.view.state.field(typstNodesField, false) ?? [];
-              if (!currentNodes.some((current) => current.id === node.id)) return;
-
               this.view.dispatch({
-                effects: setRenderedMathEffect.of([
-                  { nodeId: node.id, key, html },
-                ]),
+                effects: setRenderedMathEffect.of([{ ticket, html }]),
               });
             })
             .catch((error) => {
               console.error('Typst render error:', error);
-              if (this.pending.get(node.id) !== key) return;
+              if (this.pending.get(node.id) !== pendingKey) return;
               this.pending.delete(node.id);
+              this.view.dispatch({
+                effects: setRenderedMathEffect.of([
+                  { ticket, error: error instanceof Error ? error.message : 'Render error' },
+                ]),
+              });
             });
         }
       }
@@ -424,18 +854,139 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
   );
 }
 
+function createMathInteractionHandlers(): Extension {
+  return EditorView.domEventHandlers({
+    compositionstart(_event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const main = view.state.selection.main;
+      const node = findMathNodeBySelection(previewState.nodes, main.from, main.to, {
+        includeCaretBoundaries: true,
+      });
+      if (node == null) return false;
+
+      view.dispatch({
+        effects: [
+          setCompositionStateEffect.of({
+            compositionNodeId: node.id,
+            pendingCompositionExitNodeId: null,
+          }),
+          applyMathIntentEffect.of({
+            type: 'enter',
+            nodeId: node.id,
+            selection: view.state.selection,
+          }),
+        ],
+      });
+      return false;
+    },
+    compositionend(_event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const nodeId = previewState.compositionNodeId ?? previewState.editingNodeId;
+      if (nodeId == null) return false;
+
+      view.dispatch({
+        effects: applyMathIntentEffect.of({
+          type: 'enter',
+          nodeId,
+          selection: view.state.selection,
+        }),
+      });
+      view.dispatch({
+        effects: setCompositionStateEffect.of({
+          compositionNodeId: null,
+          pendingCompositionExitNodeId: nodeId,
+        }),
+      });
+      return false;
+    },
+    keydown(event, view) {
+      const previewState = view.state.field(mathPreviewStateField);
+      const main = view.state.selection.main;
+      if (main.empty && previewState.editingNodeId == null) {
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'start');
+          const entry =
+            boundaryNode != null
+              ? {
+                  node: boundaryNode,
+                  anchor: getInteriorSelectionAnchor(boundaryNode, 'forward'),
+                }
+              : findNodeForDirectionalEntry(
+                  view.state,
+                  previewState.nodes,
+                  main.head,
+                  'forward'
+                );
+          if (entry != null) {
+            event.preventDefault();
+            view.dispatch({
+              selection: { anchor: entry.anchor },
+              effects: applyMathIntentEffect.of({
+                type: 'enter',
+                nodeId: entry.node.id,
+                selection: EditorSelection.single(entry.anchor),
+              }),
+              scrollIntoView: true,
+            });
+            return true;
+          }
+        }
+
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'end');
+          const entry =
+            boundaryNode != null
+              ? {
+                  node: boundaryNode,
+                  anchor: getInteriorSelectionAnchor(boundaryNode, 'backward'),
+                }
+              : findNodeForDirectionalEntry(
+                  view.state,
+                  previewState.nodes,
+                  main.head,
+                  'backward'
+                );
+          if (entry != null) {
+            event.preventDefault();
+            view.dispatch({
+              selection: { anchor: entry.anchor },
+              effects: applyMathIntentEffect.of({
+                type: 'enter',
+                nodeId: entry.node.id,
+                selection: EditorSelection.single(entry.anchor),
+              }),
+              scrollIntoView: true,
+            });
+            return true;
+          }
+        }
+      }
+
+      const editingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
+      if (editingNode == null) return false;
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        view.dispatch({
+          effects: applyMathIntentEffect.of({ type: 'leave-current' }),
+        });
+        return true;
+      }
+
+      return false;
+    },
+  });
+}
+
 export function typstRichMath(api: TypstParseAPI): Extension {
   const blockMathDecorationsField = StateField.define<DecorationSet>({
     create(state) {
       return buildMathDecorations(state, 'block');
     },
-    update(_decos, tr) {
+    update(_value, tr) {
       return buildMathDecorations(tr.state, 'block');
     },
-    provide: (field) => [
-      EditorView.decorations.from(field),
-      EditorView.atomicRanges.of((view) => view.state.field(field)),
-    ],
+    provide: (field) => EditorView.decorations.from(field),
   });
 
   const inlineMathPreviewPlugin = ViewPlugin.fromClass(
@@ -451,31 +1002,23 @@ export function typstRichMath(api: TypstParseAPI): Extension {
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
-          update.startState.field(typstNodesField, false) !==
-            update.state.field(typstNodesField, false)
+          update.startState.field(mathPreviewStateField) !==
+            update.state.field(mathPreviewStateField)
         ) {
-          this.decorations = buildMathDecorations(
-            update.state,
-            'inline'
-          );
+          this.decorations = buildMathDecorations(update.state, 'inline');
         }
       }
     },
     {
       decorations: (plugin) => plugin.decorations,
-      provide: (plugin) =>
-        EditorView.atomicRanges.of(
-          (view) => view.plugin(plugin)?.decorations ?? Decoration.none
-        ),
     }
   );
 
   return [
-    typstNodesField,
-    renderedMathField,
-    activeMathNodeField,
+    mathPreviewStateField,
     blockMathDecorationsField,
     inlineMathPreviewPlugin,
+    createMathInteractionHandlers(),
     createParseScheduler(api),
     createRenderScheduler(api),
   ];

@@ -227,6 +227,10 @@ export default function App() {
     line-height: normal !important;
   }
 
+  .cm-typst-hidden-source {
+    display: none;
+  }
+
   .cm-editor,
   .cm-content,
   .cm-line,

@@ -1,21 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use typst_syntax::{parse, LinkedNode, SyntaxKind};
 
 #[derive(Serialize)]
 struct AstNode {
-    id: String,
+    range_id: String,
     #[serde(rename = "type")]
     node_type: String,
     from: usize,
     to: usize,
     snippet: String,
     is_block: bool,
+    content_hash: String,
 }
 
 fn byte_to_utf16_offset(source: &str, byte_offset: usize) -> usize {
     source[..byte_offset].encode_utf16().count()
+}
+
+fn hash_snippet(snippet: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    snippet.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 // 【核心鲁棒性增强】：精准判定 Typst 的 Block Math
@@ -48,12 +57,13 @@ fn extract_equations(node: &LinkedNode, source: &str, out: &mut Vec<AstNode>) {
             let is_block = detect_is_block(&snippet);
 
             out.push(AstNode {
-                id: format!("eq:{}:{}", start_byte, end_byte),
+                range_id: format!("eq:{}:{}", start_byte, end_byte),
                 node_type: "equation".to_string(),
                 from: byte_to_utf16_offset(source, start_byte),
                 to: byte_to_utf16_offset(source, end_byte),
                 snippet: snippet.clone(),
                 is_block,
+                content_hash: hash_snippet(&snippet),
             });
         }
         return; // 找到公式即返回，不再深入解析内部
