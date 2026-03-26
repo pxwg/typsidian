@@ -1,8 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use typst_syntax::{parse, LinkedNode, SyntaxKind};
 
 #[derive(Serialize)]
@@ -21,10 +19,29 @@ fn byte_to_utf16_offset(source: &str, byte_offset: usize) -> usize {
     source[..byte_offset].encode_utf16().count()
 }
 
+/// FNV-1a 32-bit hash over UTF-16 code units, matching the JS `hashString` in mathPreviewModel.ts.
 fn hash_snippet(snippet: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    snippet.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
+    let mut hash: u32 = 2166136261;
+    for code_unit in snippet.encode_utf16() {
+        hash ^= code_unit as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    format!("{:x}", hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hash_snippet;
+
+    /// These expected values are produced by the JS `hashString` in mathPreviewModel.ts,
+    /// verifying cross-language hash parity.
+    #[test]
+    fn hash_matches_js_fnv1a() {
+        assert_eq!(hash_snippet("$x$"), "e028466f");
+        assert_eq!(hash_snippet("$ x $"), "bd6ab47");
+        assert_eq!(hash_snippet("$\\alpha + \\beta$"), "6d3cad74");
+        assert_eq!(hash_snippet(""), "811c9dc5");
+    }
 }
 
 // 【核心鲁棒性增强】：精准判定 Typst 的 Block Math
