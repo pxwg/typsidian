@@ -129,3 +129,72 @@ test('string with escaped quote', () => {
   assert.ok(str);
   assert.equal(str.from, 1);
 });
+
+// ── No-conflict / safety tests (acceptance criterion: page-wide highlight
+// must not cause rendering corruption, style-override anomalies, or
+// performance regression) ──────────────────────────────────────────────────
+
+// Tokens must never overlap, so mark decorations built from them do not
+// produce conflicting ranges in CodeMirror's DecorationSet.
+function assertNoOverlappingTokens(source) {
+  const tokens = tokenizeTypstMath(source, 0);
+  for (let i = 1; i < tokens.length; i++) {
+    assert.ok(
+      tokens[i].from >= tokens[i - 1].to,
+      `tokens overlap at index ${i}: [${tokens[i-1].from},${tokens[i-1].to}) vs [${tokens[i].from},${tokens[i].to}) in "${source}"`
+    );
+  }
+}
+
+// Tokens must be within [0, source.length) so decorations are never
+// out-of-document-bounds, preventing CodeMirror range-set panics.
+function assertTokensInBounds(source) {
+  const tokens = tokenizeTypstMath(source, 0);
+  for (const t of tokens) {
+    assert.ok(t.from >= 0, `token.from ${t.from} < 0 in "${source}"`);
+    assert.ok(t.to <= source.length, `token.to ${t.to} > source.length in "${source}"`);
+  }
+}
+
+const testExpressions = [
+  '$x$',
+  '$alpha + beta$',
+  '$sum_(i=1)^n x_i$',
+  '$3.14 * r^2$',
+  '$f(x) = x^2 + 2x + 1$',
+  '$ A arrow.r B $',
+  '$#text("hello")$',
+  '$"quoted string"$',
+  '$$',            // empty math
+  '$   $',         // whitespace-only math
+  '$a + b - c * d / e$',
+  '$<=  >=  !=  ->  ...$',
+];
+
+test('no overlapping tokens for various math expressions', () => {
+  for (const expr of testExpressions) {
+    assertNoOverlappingTokens(expr);
+  }
+});
+
+test('all tokens are within document bounds', () => {
+  for (const expr of testExpressions) {
+    assertTokensInBounds(expr);
+  }
+});
+
+test('tokens with non-zero offset stay within [offset, offset+length)', () => {
+  const source = '$x + y$';
+  const offset = 42;
+  const tokens = tokenizeTypstMath(source, offset);
+  for (const t of tokens) {
+    assert.ok(t.from >= offset, `token.from ${t.from} < offset ${offset}`);
+    assert.ok(t.to <= offset + source.length, `token.to ${t.to} > offset+len`);
+  }
+});
+
+test('non-overlapping invariant holds for complex nested expression', () => {
+  // A realistic Typst equation with many token types interleaved
+  assertNoOverlappingTokens('$integral_0^1 f(x) dif x = sum_(n=0)^oo a_n / n!$');
+  assertNoOverlappingTokens('$vec(a, b) dot vec(c, d) = a c + b d$');
+});
