@@ -292,3 +292,91 @@ test('restoreArchivedEntry finds prior render state by content hash', () => {
   ]);
   assert.equal(restoreArchivedEntry(archived, node)?.renderRecord?.html, '<span>x</span>');
 });
+
+// ─── scanMathShellNodes known-failure cases ───────────────────────────────────
+// These tests document why scanMathShellNodes is NOT used as the primary node
+// source in the docChanged hot path: it produces incorrect nodes for several
+// valid Typst scenarios.
+
+test('scanMathShellNodes misses long formula when closing delimiter is outside window', () => {
+  // Formula spanning 72 chars — more than the 64-char heuristic window.
+  const longContent = 'x'.repeat(70);
+  const longFormula = `$${longContent}$`;
+  // Narrow window that only contains the opening $ but not the closing one.
+  const narrowRegion = [{ from: 0, to: 64 }];
+  const shells = scanMathShellNodes(longFormula, narrowRegion);
+  // Produces an unclosed "shell-open" rather than a valid equation node.
+  assert.equal(shells.length, 1);
+  assert.ok(
+    shells[0].range_id.startsWith('shell-open:'),
+    'expected shell-open for out-of-window closing delimiter'
+  );
+});
+
+test('scanMathShellNodes incorrectly pairs non-math dollar signs as math', () => {
+  // Two dollar signs used as currency markers, not Typst math.
+  const source = 'Price: $100 and $200 total';
+  const regions = [{ from: 0, to: source.length }];
+  const shells = scanMathShellNodes(source, regions);
+  // Greedily pairs the first and second $ — this is wrong; neither is math.
+  assert.equal(shells.length, 1);
+  assert.equal(shells[0].snippet, '$100 and $');
+});
+
+test('scanMathShellNodes creates unclosed node when only opening delimiter is in window', () => {
+  const suffix = 'y'.repeat(70);
+  const source = `start $formula + ${suffix}$ end`;
+  // Window around a single-sided edit — only the opening $ is in scope.
+  const regions = [{ from: 0, to: 20 }];
+  const shells = scanMathShellNodes(source, regions);
+  // Results in a shell-open node with wrong extent.
+  assert.ok(
+    shells.every((s) => s.range_id.startsWith('shell-open:')),
+    'expected only unclosed shell nodes for one-sided window'
+  );
+});
+
+// ─── mapMathNodesThroughChanges: correct behaviour for the same scenarios ─────
+// These tests verify that remapping existing nodes through document changes
+// (the replacement strategy) handles all cases cleanly.
+
+test('mapMathNodesThroughChanges preserves long formula after interior edit', () => {
+  const longContent = 'x'.repeat(70);
+  const source = `prefix $${longContent}$ suffix`;
+  const doc = Text.of([source]);
+  const nodeFrom = 7; // position of opening $
+  const nodeTo = nodeFrom + 1 + 70 + 1; // $ + content + $
+  const nodes = [
+    mathNode({ from: nodeFrom, to: nodeTo, source: `$${longContent}$`, contentHash: 'long' }),
+  ];
+  // Edit a character inside the formula.
+  const changes = ChangeSet.of([{ from: nodeFrom + 5, to: nodeFrom + 6, insert: 'z' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1, 'long-formula node must survive remapping');
+  assert.ok(mapped[0].source.startsWith('$'), 'remapped source preserves opening delimiter');
+  assert.ok(mapped[0].source.endsWith('$'), 'remapped source preserves closing delimiter');
+});
+
+test('mapMathNodesThroughChanges shifts node correctly after insert before opening delimiter', () => {
+  const doc = Text.of(['$x$']);
+  const nodes = [mathNode({ from: 0, to: 3, source: '$x$' })];
+  const changes = ChangeSet.of([{ from: 0, insert: 'prefix ' }], doc.length);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, changes.apply(doc), 2);
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0].from, 7);
+  assert.equal(mapped[0].to, 10);
+  assert.equal(mapped[0].source, '$x$');
+});
+
+test('mapMathNodesThroughChanges keeps editing node intact when content is changed inside', () => {
+  const doc = Text.of(['aa $x$ bb']);
+  const nodes = [mathNode({ from: 3, to: 6, source: '$x$', contentHash: 'hash-x' })];
+  // Typing inside the formula — replaces 'x' with 'yz'.
+  const changes = ChangeSet.of([{ from: 4, to: 5, insert: 'yz' }], doc.length);
+  const newDoc = changes.apply(doc);
+  const mapped = mapMathNodesThroughChanges(nodes, changes, newDoc, 2);
+  assert.equal(mapped.length, 1, 'node must survive interior edit');
+  assert.equal(mapped[0].from, 3);
+  assert.equal(mapped[0].to, 7);  // 'yz' is 2 chars vs 1, so to shifts by 1
+  assert.equal(mapped[0].source, '$yz$');
+});
