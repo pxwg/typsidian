@@ -358,7 +358,7 @@ export function selectionTouchesNode(
 export function shouldKeepEditingIsland(
   node: MathNode,
   selection: MathSelectionSnapshot,
-  bias?: 'start' | 'end'
+  _bias?: 'start' | 'end'
 ): boolean {
   if (!selection.empty) {
     if (selectionWithinNode(node, selection.from, selection.to)) {
@@ -367,19 +367,12 @@ export function shouldKeepEditingIsland(
     return selectionTouchesNode(node, selection);
   }
 
-  if (bias === 'start' && selection.from === node.from) {
-    return true;
-  }
-
-  if (bias === 'end' && selection.from === node.to) {
-    return true;
-  }
-
-  if (selection.from === node.from || selection.from === node.to) {
-    return false;
-  }
-
-  return selection.from > node.from && selection.from < node.to;
+  // Unified boundary semantics: keep editing island for any caret position
+  // within [node.from, node.to] inclusive.  Both edge positions (the opening
+  // and closing delimiter columns) count as "on" the formula source, so the
+  // source remains visible without requiring a specific directional bias.
+  // A caret strictly outside the range (< node.from or > node.to) exits.
+  return selection.from >= node.from && selection.from <= node.to;
 }
 
 export function restoreArchivedEntry(
