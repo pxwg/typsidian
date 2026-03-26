@@ -38,6 +38,17 @@ export interface TypstRenderContext {
   fontSizePx: number;
 }
 
+interface RenderedMathEntry {
+  key: string;
+  html: string;
+}
+
+interface RenderedMathUpdate {
+  nodeId: string;
+  key: string;
+  html: string;
+}
+
 function parseCssPixelValue(value: string, fallback: number): number {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -53,26 +64,100 @@ function measureEditorMetrics(host: HTMLElement): TypstRenderContext {
   };
 }
 
-function requestLayoutRefresh(view: EditorView) {
-  requestAnimationFrame(() => {
-    if (view.dom.isConnected) {
-      view.requestMeasure();
-    }
-  });
-}
-
 const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
+const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
 
 const typstNodesField = StateField.define<TypstAstNode[]>({
   create() {
     return [];
   },
   update(value, tr) {
-    if (tr.docChanged) return [];
     for (const e of tr.effects) {
       if (e.is(setParsedNodesEffect)) return e.value;
     }
-    return value;
+    if (!tr.docChanged) return value;
+
+    const mapped: TypstAstNode[] = [];
+    for (const node of value) {
+      let dominated = false;
+      tr.changes.iterChangedRanges((fromA, toA) => {
+        if (fromA < node.to && toA > node.from) dominated = true;
+      });
+      if (dominated) continue;
+
+      const newFrom = tr.changes.mapPos(node.from, 1);
+      const newTo = tr.changes.mapPos(node.to, -1);
+      if (newFrom >= newTo || newTo > tr.state.doc.length) continue;
+
+      mapped.push({ ...node, from: newFrom, to: newTo });
+    }
+    return mapped;
+  },
+});
+
+const renderedMathField = StateField.define<Map<string, RenderedMathEntry>>({
+  create() {
+    return new Map();
+  },
+  update(value, tr) {
+    let next = value;
+
+    for (const e of tr.effects) {
+      if (e.is(setParsedNodesEffect)) {
+        const activeIds = new Set(e.value.map((node) => node.id));
+        next = new Map(
+          [...next].filter(([nodeId]) => activeIds.has(nodeId))
+        );
+      }
+    }
+
+    for (const e of tr.effects) {
+      if (e.is(setRenderedMathEffect)) {
+        if (next === value) next = new Map(next);
+        for (const update of e.value) {
+          next.set(update.nodeId, {
+            key: update.key,
+            html: update.html,
+          });
+        }
+      }
+    }
+
+    return next;
+  },
+});
+
+function findActiveMathNode(
+  state: EditorState,
+  nodes: readonly TypstAstNode[],
+  preferredId: string | null
+): string | null {
+  const main = state.selection.main;
+
+  const matchesSelection = (node: TypstAstNode) => {
+    if (main.empty) {
+      return main.head >= node.from && main.head <= node.to;
+    }
+    return main.from >= node.from && main.to <= node.to;
+  };
+
+  if (preferredId != null) {
+    const preferred = nodes.find((node) => node.id === preferredId);
+    if (preferred && matchesSelection(preferred)) return preferred.id;
+  }
+
+  const matched = nodes.find(matchesSelection);
+  return matched?.id ?? null;
+}
+
+const activeMathNodeField = StateField.define<string | null>({
+  create(state) {
+    const nodes = state.field(typstNodesField, false) ?? [];
+    return findActiveMathNode(state, nodes, null);
+  },
+  update(value, tr) {
+    const nodes = tr.state.field(typstNodesField, false) ?? [];
+    return findActiveMathNode(tr.state, nodes, value);
   },
 });
 
@@ -80,7 +165,7 @@ class MathWidget extends WidgetType {
   constructor(
     readonly node: TypstAstNode,
     readonly isMultiLine: boolean,
-    readonly api: TypstParseAPI
+    readonly html: string
   ) {
     super();
   }
@@ -88,7 +173,8 @@ class MathWidget extends WidgetType {
   eq(other: MathWidget) {
     return (
       this.node.snippet === other.node.snippet &&
-      this.isMultiLine === other.isMultiLine
+      this.isMultiLine === other.isMultiLine &&
+      this.html === other.html
     );
   }
 
@@ -104,40 +190,17 @@ class MathWidget extends WidgetType {
 
     if (this.isMultiLine) {
       el.style.margin = '0';
-      el.style.padding = '8px 0';
-      el.style.boxSizing = 'border-box';
-      el.style.minHeight = '40px';
       el.style.textAlign = 'center';
     } else {
       el.style.margin = '0 2px';
     }
-
-    el.innerHTML = `<span style="color: inherit; font: inherit; opacity: 0.5;">...</span>`;
-    requestLayoutRefresh(view);
-    requestAnimationFrame(() => {
-      if (!el.isConnected) return;
-
-      const renderContext = measureEditorMetrics(el);
-      el.innerHTML = `<span style="color: ${renderContext.cssColor}; font-family: monospace; opacity: 0.5;">...</span>`;
-
-      this.api
-        .renderMath(this.node.snippet, this.isMultiLine, renderContext)
-        .then((svgString) => {
-          if (!el.isConnected) return;
-          el.innerHTML = svgString;
-          requestLayoutRefresh(view);
-        })
-        .catch(() => {
-          if (!el.isConnected) return;
-          el.innerHTML = `<span style="color: red;">Error</span>`;
-          requestLayoutRefresh(view);
-        });
-    });
+    el.innerHTML = this.html;
 
     el.addEventListener('mousedown', (e) => {
       e.preventDefault();
+      const pos = view.posAtDOM(el);
       view.dispatch({
-        selection: { anchor: this.node.from },
+        selection: { anchor: pos },
         scrollIntoView: true,
       });
       view.focus();
@@ -166,11 +229,43 @@ class MathWidget extends WidgetType {
   }
 }
 
-function buildDecorations(
+function placeholderHtml(isBlock: boolean): string {
+  if (isBlock) {
+    return '<div class="typst-display-math"><span style="color: inherit; font: inherit; opacity: 0.5;">...</span></div>';
+  }
+
+  return '<span class="typst-inline-math" style="color: inherit; font: inherit; opacity: 0.5;">...</span>';
+}
+
+function makeRenderKey(
+  node: TypstAstNode,
+  isBlock: boolean,
+  context: TypstRenderContext
+): string {
+  return [
+    isBlock ? 'block' : 'inline',
+    context.cssColor,
+    Number(context.fontSizePx.toFixed(3)),
+    node.snippet,
+  ].join(':');
+}
+
+function isBlockMathNode(state: EditorState, node: TypstAstNode): boolean {
+  const startLine = state.doc.lineAt(node.from);
+  const endLine = state.doc.lineAt(node.to);
+  return startLine.number !== endLine.number || node.is_block;
+}
+
+function isNodeInEditMode(state: EditorState, node: TypstAstNode): boolean {
+  return state.field(activeMathNodeField, false) === node.id;
+}
+
+function buildMathDecorations(
   state: EditorState,
-  api: TypstParseAPI
+  mode: 'inline' | 'block'
 ): DecorationSet {
   const nodes = state.field(typstNodesField, false) ?? [];
+  const renderedMath = state.field(renderedMathField, false);
   const builder = new RangeSetBuilder<Decoration>();
   let lastTo = -1;
 
@@ -179,41 +274,38 @@ function buildDecorations(
   for (const node of sortedNodes) {
     if (node.to > state.doc.length) continue;
     if (node.from < lastTo) continue;
-
-    let isActive = false;
-    for (const sel of state.selection.ranges) {
-      // 只要光标碰到边缘或进入内部，立刻唤醒源码
-      if (sel.from <= node.to && sel.to >= node.from) {
-        isActive = true;
-        break;
-      }
-    }
-
-    if (isActive) {
+    if (isNodeInEditMode(state, node)) {
       lastTo = node.to;
       continue;
     }
 
-    const startLine = state.doc.lineAt(node.from);
-    const endLine = state.doc.lineAt(node.to);
-    const isMultiLine = startLine.number !== endLine.number || node.is_block;
+    const isBlock = isBlockMathNode(state, node);
+    if (mode === 'block' ? !isBlock : isBlock) {
+      lastTo = node.to;
+      continue;
+    }
 
-    if (isMultiLine) {
+    if (isBlock) {
+      const html =
+        renderedMath?.get(node.id)?.html ?? placeholderHtml(true);
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
-          widget: new MathWidget(node, true, api),
+          widget: new MathWidget(node, true, html),
           block: true,
           inclusive: false,
         })
       );
     } else {
+      const html =
+        renderedMath?.get(node.id)?.html ?? placeholderHtml(false);
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
-          widget: new MathWidget(node, false, api),
+          widget: new MathWidget(node, false, html),
+          inclusive: false,
         })
       );
     }
@@ -258,20 +350,133 @@ function createParseScheduler(api: TypstParseAPI): Extension {
   );
 }
 
+function createRenderScheduler(api: TypstParseAPI): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      private pending = new Map<string, string>();
+
+      constructor(readonly view: EditorView) {
+        this.scheduleRender();
+      }
+
+      update(update: ViewUpdate) {
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          update.geometryChanged ||
+          update.startState.field(typstNodesField, false) !==
+            update.state.field(typstNodesField, false) ||
+          update.startState.field(renderedMathField) !==
+            update.state.field(renderedMathField)
+        ) {
+          this.scheduleRender();
+        }
+      }
+
+      destroy() {
+        this.pending.clear();
+      }
+
+      private scheduleRender() {
+        const state = this.view.state;
+        const nodes = state.field(typstNodesField, false) ?? [];
+        const renderedMath = state.field(renderedMathField);
+        const renderContext = measureEditorMetrics(this.view.dom);
+
+        for (const node of nodes) {
+          if (isNodeInEditMode(state, node)) continue;
+
+          const isBlock = isBlockMathNode(state, node);
+          const key = makeRenderKey(node, isBlock, renderContext);
+          const rendered = renderedMath.get(node.id);
+
+          if (rendered?.key === key) continue;
+          if (this.pending.get(node.id) === key) continue;
+
+          this.pending.set(node.id, key);
+
+          api
+            .renderMath(node.snippet, isBlock, renderContext)
+            .then((html) => {
+              if (!this.view.dom.isConnected) return;
+              if (this.pending.get(node.id) !== key) return;
+              this.pending.delete(node.id);
+
+              const currentNodes =
+                this.view.state.field(typstNodesField, false) ?? [];
+              if (!currentNodes.some((current) => current.id === node.id)) return;
+
+              this.view.dispatch({
+                effects: setRenderedMathEffect.of([
+                  { nodeId: node.id, key, html },
+                ]),
+              });
+            })
+            .catch((error) => {
+              console.error('Typst render error:', error);
+              if (this.pending.get(node.id) !== key) return;
+              this.pending.delete(node.id);
+            });
+        }
+      }
+    }
+  );
+}
+
 export function typstRichMath(api: TypstParseAPI): Extension {
-  const mathDecorationsField = StateField.define<DecorationSet>({
+  const blockMathDecorationsField = StateField.define<DecorationSet>({
     create(state) {
-      return buildDecorations(state, api);
+      return buildMathDecorations(state, 'block');
     },
     update(_decos, tr) {
-      return buildDecorations(tr.state, api);
+      return buildMathDecorations(tr.state, 'block');
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => [
+      EditorView.decorations.from(field),
+      EditorView.atomicRanges.of((view) => view.state.field(field)),
+    ],
   });
+
+  const inlineMathPreviewPlugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+
+      constructor(view: EditorView) {
+        this.decorations = buildMathDecorations(view.state, 'inline');
+      }
+
+      update(update: ViewUpdate) {
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          update.startState.field(typstNodesField, false) !==
+            update.state.field(typstNodesField, false)
+        ) {
+          this.decorations = buildMathDecorations(
+            update.state,
+            'inline'
+          );
+        }
+      }
+    },
+    {
+      decorations: (plugin) => plugin.decorations,
+      provide: (plugin) =>
+        EditorView.atomicRanges.of(
+          (view) => view.plugin(plugin)?.decorations ?? Decoration.none
+        ),
+    }
+  );
 
   return [
     typstNodesField,
-    mathDecorationsField,
+    renderedMathField,
+    activeMathNodeField,
+    blockMathDecorationsField,
+    inlineMathPreviewPlugin,
     createParseScheduler(api),
+    createRenderScheduler(api),
   ];
 }
