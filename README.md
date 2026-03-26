@@ -1,6 +1,6 @@
 # Typsidian
 
-Typsidian is a Tauri + React Typst editor with inline math rendering in CodeMirror. It now also supports generic LSP integration through Tauri-backed process management and `@codemirror/lsp-client`.
+Typsidian is a Tauri + React Typst editor with inline math rendering in CodeMirror. It also supports generic LSP integration through Tauri-backed process management.
 
 ## LSP Features
 
@@ -12,7 +12,7 @@ When LSP is enabled, the editor supports:
 - hover
 - diagnostics
 
-The frontend uses [`@codemirror/lsp-client`](https://github.com/codemirror/lsp-client), while Tauri starts the local language server process and forwards raw JSON-RPC over stdio.
+The frontend aggregates multiple LSP instances in CodeMirror, while Tauri starts local language server processes and forwards raw JSON-RPC over stdio.
 
 ## Configuration
 
@@ -145,6 +145,7 @@ Mixed Typst LSP instances:
 - Cross-file definition and reference navigation work for `file://` targets.
 - If neither the project-local config nor the XDG config exists, the editor still starts, but LSP stays disabled.
 - The active document is loaded from `documentPath` or `documentUri` on startup.
+- LSP status, stderr, and raw JSON-RPC messages are written to `$XDG_DATA_HOME/typsidian/lsp.log`, or `~/.local/share/typsidian/lsp.log` when `XDG_DATA_HOME` is unset.
 
 ## Development
 

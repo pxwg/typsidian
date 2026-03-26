@@ -18,7 +18,6 @@ import {
   startLspFleet,
   uriToDisplayPath,
   type LspFleet,
-  type LspStatusPayload,
 } from "./lsp";
 
 const TYPST_TEXT_FONT = "Source Serif 4";
@@ -145,10 +144,7 @@ function decodePathFromUri(uri: string): string | null {
 export default function App() {
   const [wasmReady, setWasmReady] = useState(false);
   const [lspFleet, setLspFleet] = useState<LspFleet | null>(null);
-  const [lspEnabled, setLspEnabled] = useState(false);
-  const [lspServerCount, setLspServerCount] = useState(0);
   const [lspLanguageId, setLspLanguageId] = useState("typst");
-  const [lspStatus, setLspStatus] = useState<LspStatusPayload | null>(null);
   const [documentState, setDocumentState] = useState<DocumentState>({
     uri: "untitled:demo.typ",
     path: null,
@@ -198,12 +194,6 @@ export default function App() {
     async function initLsp() {
       const config = await loadLspConfig().catch((error) => {
         console.error("Failed to load LSP config", error);
-        setLspEnabled(false);
-        setLspStatus({
-          serverId: "config",
-          kind: "error",
-          message: `Failed to load LSP config: ${String(error)}`,
-        });
         return undefined;
       });
       if (disposed) return;
@@ -213,19 +203,11 @@ export default function App() {
       }
 
       if (!config) {
-        setLspEnabled(false);
-        setLspStatus({
-          serverId: "config",
-          kind: "disabled",
-          message: "LSP disabled. Add .typsidian-lsp.json or an XDG config at $XDG_CONFIG_HOME/typsidian/lsp.json.",
-        });
         return;
       }
 
       const primaryServer = config.servers[0];
       if (!primaryServer) {
-        setLspEnabled(false);
-        setLspStatus({ kind: "disabled", serverId: "config", message: "No LSP servers configured." });
         return;
       }
 
@@ -270,22 +252,11 @@ export default function App() {
 
             return viewPromise;
           },
-          status: (message) => {
-            if (!disposed) {
-              setLspStatus({ serverId: "fleet", kind: "info", message });
-            }
-          },
+          status: () => {},
         },
-        (status) => {
-          if (!disposed) setLspStatus(status);
-        },
+        () => {},
       ).catch((error) => {
         console.error("Failed to start LSP controller", error);
-        setLspStatus({
-          serverId: "fleet",
-          kind: "error",
-          message: String(error),
-        });
         return null;
       });
 
@@ -296,8 +267,6 @@ export default function App() {
 
       setLspLanguageId(primaryServer.languageId);
       if (fleet) {
-        setLspEnabled(true);
-        setLspServerCount(fleet.serverCount);
         setLspFleet(fleet);
       }
     }
@@ -333,7 +302,7 @@ export default function App() {
       }),
     ];
 
-    if (lspFleet && lspEnabled) {
+    if (lspFleet) {
       result.push(lspFleet.extension(documentState.uri, lspLanguageId));
     }
 
@@ -394,9 +363,7 @@ export default function App() {
     );
 
     return result;
-  }, [documentState.uri, lspFleet, lspEnabled, lspLanguageId, wasmReady]);
-
-  const currentPath = documentState.path ?? uriToDisplayPath(documentState.uri);
+  }, [documentState.uri, lspFleet, lspLanguageId, wasmReady]);
 
   return (
     <div style={{ height: "100vh", background: APP_BACKGROUND, padding: "18px" }}>
@@ -412,74 +379,11 @@ export default function App() {
   }
 
   .typsidian-shell {
-    display: grid;
-    grid-template-rows: auto 1fr;
-    gap: 14px;
     height: 100%;
   }
 
-  .typsidian-toolbar {
-    display: grid;
-    gap: 6px;
-    padding: 12px 14px;
-    border: 1px solid ${PANEL_BORDER};
-    background: linear-gradient(180deg, rgba(37, 43, 57, 0.98), rgba(23, 28, 38, 0.98));
-  }
-
-  .typsidian-toolbar-main {
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    align-items: baseline;
-  }
-
-  .typsidian-path {
-    font-family: "JetBrains Mono", monospace;
-    font-size: 11.5pt;
-    color: #cdd8e6;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .typsidian-badges {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
-  .typsidian-badge {
-    font-family: "JetBrains Mono", monospace;
-    font-size: 10.5pt;
-    padding: 3px 8px;
-    border: 1px solid ${PANEL_BORDER};
-    color: #b9c7d8;
-    background: rgba(255, 255, 255, 0.03);
-  }
-
-  .typsidian-badge[data-kind="started"] {
-    color: #9adf9f;
-  }
-
-  .typsidian-badge[data-kind="error"] {
-    color: #ff9a9a;
-  }
-
-  .typsidian-badge[data-kind="disabled"] {
-    color: #f7c66b;
-  }
-
-  .typsidian-status {
-    font-family: "JetBrains Mono", monospace;
-    font-size: 10.5pt;
-    color: #95a6bb;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .typsidian-editor {
+    height: 100%;
     min-height: 0;
     border: 1px solid ${PANEL_BORDER};
     background: ${PANEL_BACKGROUND};
@@ -638,25 +542,6 @@ export default function App() {
       `}</style>
 
       <div className="typsidian-shell">
-        <div className="typsidian-toolbar">
-          <div className="typsidian-toolbar-main">
-            <div className="typsidian-path">{currentPath}</div>
-            <div className="typsidian-badges">
-              <span className="typsidian-badge">LSP: {lspEnabled ? `${lspServerCount} on` : "off"}</span>
-              <span className="typsidian-badge">Def: F12</span>
-              <span className="typsidian-badge">Refs: Shift-F12</span>
-              {lspStatus ? (
-                <span className="typsidian-badge" data-kind={lspStatus.kind}>
-                  {lspStatus.kind}
-                </span>
-              ) : null}
-            </div>
-          </div>
-          <div className="typsidian-status">
-            {lspStatus?.message ?? "Hover, completion, diagnostics, goto definition and references are available when LSP is enabled."}
-          </div>
-        </div>
-
         <div className="typsidian-editor">
           <CodeMirror
             key={documentState.uri}

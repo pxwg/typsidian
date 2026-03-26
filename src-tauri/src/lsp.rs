@@ -2,13 +2,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LSP_EVENT_DIAGNOSTICS: &str = "lsp://diagnostics";
@@ -16,6 +17,7 @@ const LSP_EVENT_STATUS: &str = "lsp://status";
 const LSP_EVENT_MESSAGE: &str = "lsp://message";
 const PROJECT_CONFIG_PATH: &str = ".typsidian-lsp.json";
 const XDG_CONFIG_SUFFIX: &str = "typsidian/lsp.json";
+const XDG_DATA_SUFFIX: &str = "typsidian/lsp.log";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +142,49 @@ fn config_search_paths(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
     }
 
     Ok(unique)
+}
+
+fn log_file_path() -> Result<PathBuf, String> {
+    if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(xdg_data_home).join(XDG_DATA_SUFFIX));
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join(".local").join("share").join(XDG_DATA_SUFFIX));
+    }
+
+    Err("failed to determine XDG data directory for LSP log".to_string())
+}
+
+fn append_lsp_log_line(line: &str) {
+    let Ok(log_path) = log_file_path() else {
+        eprintln!("{line}");
+        return;
+    };
+
+    if let Some(parent) = log_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("failed to create LSP log directory {}: {err}", parent.display());
+            return;
+        }
+    }
+
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "{line}");
+        }
+        Err(err) => {
+            eprintln!("failed to open LSP log {}: {err}", log_path.display());
+        }
+    }
+}
+
+fn log_lsp_event(server_id: &str, kind: &str, message: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    append_lsp_log_line(&format!("[{ts}] [{server_id}] [{kind}] {message}"));
 }
 
 fn encode_uri_path(path: &Path) -> String {
@@ -448,12 +493,14 @@ impl LspManager {
 }
 
 fn emit_status(app: &AppHandle, server_id: &str, kind: &str, message: impl Into<String>) {
+    let message = message.into();
+    log_lsp_event(server_id, kind, &message);
     let _ = app.emit(
         LSP_EVENT_STATUS,
         LspStatusPayload {
             server_id: server_id.to_string(),
             kind: kind.to_string(),
-            message: message.into(),
+            message,
         },
     );
 }
@@ -469,6 +516,7 @@ fn spawn_reader_thread(
         loop {
             match read_message(&mut reader) {
                 Ok(Some(message)) => {
+                    log_lsp_event(&server_id, "message", &message.to_string());
                     let _ = app.emit(
                         LSP_EVENT_MESSAGE,
                         LspMessagePayload {
