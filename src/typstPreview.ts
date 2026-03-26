@@ -73,6 +73,7 @@ interface MathPreviewState {
   selectionRevealNodeIds: Set<string>;
   compositionNodeId: string | null;
   pendingCompositionExitNodeId: string | null;
+  currentContextHash: string;
 }
 
 function createEmptyMathPreviewState(): MathPreviewState {
@@ -87,6 +88,7 @@ function createEmptyMathPreviewState(): MathPreviewState {
     selectionRevealNodeIds: new Set(),
     compositionNodeId: null,
     pendingCompositionExitNodeId: null,
+    currentContextHash: '',
   };
 }
 
@@ -112,6 +114,7 @@ function renderContextHash(context: TypstRenderContext): string {
 const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
 const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
 const applyMathIntentEffect = StateEffect.define<MathIntent>();
+const setContextHashEffect = StateEffect.define<string>();
 const setCompositionStateEffect = StateEffect.define<{
   compositionNodeId?: string | null;
   pendingCompositionExitNodeId?: string | null;
@@ -259,7 +262,8 @@ function updateArchivedEntries(
 function reconcileViewState(
   previousState: MathPreviewState,
   nextNodes: readonly MathNode[],
-  selection: EditorSelection
+  selection: EditorSelection,
+  currentContextHash: string
 ): Pick<MathPreviewState, 'viewStates' | 'renderRecords' | 'editingNodeId'> {
   const nextViewStates = new Map<string, MathNodeViewState>();
   const nextRenderRecords = new Map<string, MathRenderRecord>();
@@ -297,7 +301,9 @@ function reconcileViewState(
     const previousRenderRecord =
       previousState.renderRecords.get(node.id) ??
       restoreArchivedEntry(previousState.archivedEntries, node)?.renderRecord;
-    if (previousRenderRecord?.sourceHash === node.contentHash) {
+    const contextMatches =
+      currentContextHash === '' || previousRenderRecord?.contextHash === currentContextHash;
+    if (previousRenderRecord?.sourceHash === node.contentHash && contextMatches) {
       nextRenderRecords.set(node.id, previousRenderRecord);
       if (nextViewStates.get(node.id)?.kind !== 'editing-island') {
         nextViewStates.set(node.id, getCollapsedViewState(node));
@@ -506,6 +512,11 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
     }
 
     for (const effect of tr.effects) {
+      if (effect.is(setContextHashEffect)) {
+        nextState = { ...nextState, currentContextHash: effect.value };
+        continue;
+      }
+
       if (effect.is(setCompositionStateEffect)) {
         nextState = {
           ...nextState,
@@ -536,7 +547,8 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
         const reconciledState = reconcileViewState(
           { ...nextState, archivedEntries },
           reconciled.nodes,
-          tr.state.selection
+          tr.state.selection,
+          nextState.currentContextHash
         );
         nextState = {
           ...nextState,
@@ -809,6 +821,11 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
         const previewState = this.view.state.field(mathPreviewStateField);
         const renderContext = measureEditorMetrics(this.view.dom);
         const contextHash = renderContextHash(renderContext);
+
+        if (previewState.currentContextHash !== contextHash) {
+          this.view.dispatch({ effects: setContextHashEffect.of(contextHash) });
+          return;
+        }
 
         for (const node of previewState.nodes) {
           if (!isNodeVisible(this.view, node)) continue;
