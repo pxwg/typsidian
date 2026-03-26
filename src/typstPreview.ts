@@ -7,12 +7,14 @@ import {
   WidgetType,
 } from '@codemirror/view';
 import {
+  Annotation,
   EditorSelection,
   EditorState,
   Extension,
   RangeSetBuilder,
   StateEffect,
   StateField,
+  Transaction,
 } from '@codemirror/state';
 import {
   computeDocChangedNodes,
@@ -51,6 +53,22 @@ interface RenderedMathUpdate {
   error?: string;
 }
 
+interface MeasuredBlockHeightUpdate {
+  nodeId: string;
+  heightPx: number;
+}
+
+interface ExpansionRequest {
+  epoch: number;
+  pendingSelection: EditorSelection;
+  requestedNodeIds: string[];
+}
+
+interface MaterializedExpansionUpdate {
+  epoch: number;
+  nodeIds: string[];
+}
+
 interface MathPreviewState {
   docRevision: DocRevision;
   nextNodeOrdinal: number;
@@ -60,6 +78,12 @@ interface MathPreviewState {
   archivedEntries: Map<string, MathArchivedEntry>;
   expandedNodeIds: Set<string>;
   currentContextHash: string;
+  blockPreviewHeights: Map<string, number>;
+  requestedExpandedBlockNodeIds: Set<string>;
+  materializedExpandedBlockNodeIds: Set<string>;
+  pendingSelection: EditorSelection | null;
+  expansionBarrierActive: boolean;
+  expansionEpoch: number;
 }
 
 function createEmptyMathPreviewState(): MathPreviewState {
@@ -72,6 +96,12 @@ function createEmptyMathPreviewState(): MathPreviewState {
     archivedEntries: new Map(),
     expandedNodeIds: new Set(),
     currentContextHash: '',
+    blockPreviewHeights: new Map(),
+    requestedExpandedBlockNodeIds: new Set(),
+    materializedExpandedBlockNodeIds: new Set(),
+    pendingSelection: null,
+    expansionBarrierActive: false,
+    expansionEpoch: 0,
   };
 }
 
@@ -97,6 +127,80 @@ function renderContextHash(context: TypstRenderContext): string {
 const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
 const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
 const setContextHashEffect = StateEffect.define<string>();
+const setMeasuredBlockHeightsEffect =
+  StateEffect.define<MeasuredBlockHeightUpdate[]>();
+const setExpansionRequestEffect = StateEffect.define<ExpansionRequest>();
+const setMaterializedExpansionEffect =
+  StateEffect.define<MaterializedExpansionUpdate>();
+const resolveExpansionBarrierEffect = StateEffect.define<{ epoch: number }>();
+const bypassExpansionBarrierAnnotation = Annotation.define<boolean>();
+
+function setsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  return left.size === right.size && [...left].every((value) => right.has(value));
+}
+
+function toNodeIdSet(values: readonly string[]): Set<string> {
+  return new Set(values);
+}
+
+function filterNodeIdSet(
+  values: ReadonlySet<string>,
+  predicate: (value: string) => boolean
+): Set<string> {
+  return new Set([...values].filter(predicate));
+}
+
+function intersectNodeIdSets(
+  left: ReadonlySet<string>,
+  right: ReadonlySet<string>
+): Set<string> {
+  return filterNodeIdSet(left, (value) => right.has(value));
+}
+
+function activeBlockNodeIds(nodes: readonly MathNode[]): Set<string> {
+  return new Set(
+    nodes.filter((node) => node.displayMode === 'block').map((node) => node.id)
+  );
+}
+
+function allRequestedBlocksMaterialized(
+  requestedNodeIds: ReadonlySet<string>,
+  materializedNodeIds: ReadonlySet<string>
+): boolean {
+  return [...requestedNodeIds].every((nodeId) => materializedNodeIds.has(nodeId));
+}
+
+function selectionChanged(tr: Transaction): boolean {
+  return !tr.startState.selection.eq(tr.newSelection);
+}
+
+function transactionUserEvent(tr: Transaction): string | undefined {
+  if (tr.isUserEvent('select.pointer')) return 'select.pointer';
+  if (tr.isUserEvent('select')) return 'select';
+  return undefined;
+}
+
+function makeBlockedSelectionTransaction(
+  tr: Transaction,
+  previewState: MathPreviewState,
+  requestedNodeIds: ReadonlySet<string>
+) {
+  const effects = [
+    ...tr.effects,
+    setExpansionRequestEffect.of({
+      epoch: previewState.expansionEpoch + 1,
+      pendingSelection: tr.newSelection,
+      requestedNodeIds: [...requestedNodeIds],
+    }),
+  ];
+
+  return {
+    selection: tr.startState.selection,
+    effects,
+    scrollIntoView: false,
+    userEvent: transactionUserEvent(tr),
+  };
+}
 
 function getNodeById(
   nodes: readonly MathNode[],
@@ -121,13 +225,39 @@ function getExpandedViewState(node: MathNode): MathNodeViewState {
   return { kind: 'editing-island', revision: node.revision };
 }
 
-function collectExpandedNodeIds(
+function collectRequestedBlockExpandedNodeIds(
   nodes: readonly MathNode[],
   selection: EditorSelection
 ): Set<string> {
   const expanded = new Set<string>();
 
   for (const node of nodes) {
+    if (node.displayMode !== 'block') continue;
+    if (
+      selectionTouchesNode(node, selection, { includeCaretBoundaries: true })
+    ) {
+      expanded.add(node.id);
+    }
+  }
+
+  return expanded;
+}
+
+function collectDisplayExpandedNodeIds(
+  nodes: readonly MathNode[],
+  selection: EditorSelection,
+  requestedExpandedBlockNodeIds: ReadonlySet<string>
+): Set<string> {
+  const expanded = new Set<string>();
+
+  for (const node of nodes) {
+    if (node.displayMode === 'block') {
+      if (requestedExpandedBlockNodeIds.has(node.id)) {
+        expanded.add(node.id);
+      }
+      continue;
+    }
+
     if (
       selectionTouchesNode(node, selection, { includeCaretBoundaries: true })
     ) {
@@ -162,11 +292,16 @@ function reconcileViewState(
   previousState: MathPreviewState,
   nextNodes: readonly MathNode[],
   selection: EditorSelection,
-  currentContextHash: string
+  currentContextHash: string,
+  requestedExpandedBlockNodeIds: ReadonlySet<string>
 ): Pick<MathPreviewState, 'viewStates' | 'renderRecords' | 'expandedNodeIds'> {
   const nextViewStates = new Map<string, MathNodeViewState>();
   const nextRenderRecords = new Map<string, MathRenderRecord>();
-  const expandedNodeIds = collectExpandedNodeIds(nextNodes, selection);
+  const expandedNodeIds = collectDisplayExpandedNodeIds(
+    nextNodes,
+    selection,
+    requestedExpandedBlockNodeIds
+  );
 
   for (const node of nextNodes) {
     const previousViewState = previousState.viewStates.get(node.id);
@@ -225,14 +360,29 @@ function syncExpandedNodes(
   previewState: MathPreviewState,
   selection: EditorSelection
 ): MathPreviewState {
-  const expandedNodeIds = collectExpandedNodeIds(previewState.nodes, selection);
-  const sameExpandedSet =
-    expandedNodeIds.size === previewState.expandedNodeIds.size &&
-    [...expandedNodeIds].every((nodeId) =>
-      previewState.expandedNodeIds.has(nodeId)
-    );
+  const requestedExpandedBlockNodeIds = previewState.expansionBarrierActive
+    ? previewState.requestedExpandedBlockNodeIds
+    : collectRequestedBlockExpandedNodeIds(previewState.nodes, selection);
+  const materializedExpandedBlockNodeIds = intersectNodeIdSets(
+    previewState.materializedExpandedBlockNodeIds,
+    requestedExpandedBlockNodeIds
+  );
+  const expandedNodeIds = collectDisplayExpandedNodeIds(
+    previewState.nodes,
+    selection,
+    requestedExpandedBlockNodeIds
+  );
+  const sameExpandedSet = setsEqual(expandedNodeIds, previewState.expandedNodeIds);
+  const sameRequestedBlocks = setsEqual(
+    requestedExpandedBlockNodeIds,
+    previewState.requestedExpandedBlockNodeIds
+  );
+  const sameMaterializedBlocks = setsEqual(
+    materializedExpandedBlockNodeIds,
+    previewState.materializedExpandedBlockNodeIds
+  );
 
-  if (sameExpandedSet) {
+  if (sameExpandedSet && sameRequestedBlocks && sameMaterializedBlocks) {
     return previewState;
   }
 
@@ -263,6 +413,8 @@ function syncExpandedNodes(
     ...previewState,
     viewStates,
     expandedNodeIds,
+    requestedExpandedBlockNodeIds,
+    materializedExpandedBlockNodeIds,
   };
 }
 
@@ -281,9 +433,15 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
         tr.state.doc,
         docRevision
       );
-      const nextExpandedNodeIds = collectExpandedNodeIds(
+      const activeBlockIds = activeBlockNodeIds(mappedNodes);
+      const requestedExpandedBlockNodeIds = filterNodeIdSet(
+        value.requestedExpandedBlockNodeIds,
+        (nodeId) => activeBlockIds.has(nodeId)
+      );
+      const nextExpandedNodeIds = collectDisplayExpandedNodeIds(
         mappedNodes,
-        tr.state.selection
+        tr.state.selection,
+        requestedExpandedBlockNodeIds
       );
       const nextViewStates = new Map<string, MathNodeViewState>();
 
@@ -309,6 +467,17 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           mappedNodes
         ),
         expandedNodeIds: nextExpandedNodeIds,
+        blockPreviewHeights: new Map(
+          [...value.blockPreviewHeights].filter(([nodeId]) =>
+            mappedNodes.some((node) => node.id === nodeId)
+          )
+        ),
+        requestedExpandedBlockNodeIds,
+        materializedExpandedBlockNodeIds: filterNodeIdSet(
+          value.materializedExpandedBlockNodeIds,
+          (nodeId) => activeBlockIds.has(nodeId)
+        ),
+        pendingSelection: value.pendingSelection?.map(tr.changes) ?? null,
       };
     }
 
@@ -334,13 +503,23 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           { ...nextState, archivedEntries },
           reconciled.nodes,
           tr.state.selection,
-          nextState.currentContextHash
+          nextState.currentContextHash,
+          nextState.requestedExpandedBlockNodeIds
         );
+        const activeBlockIds = activeBlockNodeIds(reconciled.nodes);
         nextState = {
           ...nextState,
           nodes: reconciled.nodes,
           nextNodeOrdinal: reconciled.nextNodeOrdinal,
           archivedEntries,
+          requestedExpandedBlockNodeIds: filterNodeIdSet(
+            nextState.requestedExpandedBlockNodeIds,
+            (nodeId) => activeBlockIds.has(nodeId)
+          ),
+          materializedExpandedBlockNodeIds: filterNodeIdSet(
+            nextState.materializedExpandedBlockNodeIds,
+            (nodeId) => activeBlockIds.has(nodeId)
+          ),
           ...reconciledState,
         };
         continue;
@@ -394,6 +573,87 @@ const mathPreviewStateField = StateField.define<MathPreviewState>({
           renderRecords,
           viewStates,
         };
+        continue;
+      }
+
+      if (effect.is(setMeasuredBlockHeightsEffect)) {
+        const activeIds = new Set(nextState.nodes.map((node) => node.id));
+        let blockPreviewHeights = nextState.blockPreviewHeights;
+
+        for (const update of effect.value) {
+          if (!activeIds.has(update.nodeId)) continue;
+          const heightPx = Math.max(0, Math.round(update.heightPx));
+          const previousHeight = blockPreviewHeights.get(update.nodeId);
+          if (previousHeight === heightPx) continue;
+
+          if (blockPreviewHeights === nextState.blockPreviewHeights) {
+            blockPreviewHeights = new Map(blockPreviewHeights);
+          }
+
+          blockPreviewHeights.set(update.nodeId, heightPx);
+        }
+
+        if (blockPreviewHeights !== nextState.blockPreviewHeights) {
+          nextState = {
+            ...nextState,
+            blockPreviewHeights,
+          };
+        }
+        continue;
+      }
+
+      if (effect.is(setExpansionRequestEffect)) {
+        const requestedExpandedBlockNodeIds = toNodeIdSet(
+          effect.value.requestedNodeIds
+        );
+        nextState = {
+          ...nextState,
+          requestedExpandedBlockNodeIds,
+          materializedExpandedBlockNodeIds: intersectNodeIdSets(
+            nextState.materializedExpandedBlockNodeIds,
+            requestedExpandedBlockNodeIds
+          ),
+          pendingSelection: effect.value.pendingSelection,
+          expansionBarrierActive: true,
+          expansionEpoch: effect.value.epoch,
+        };
+        continue;
+      }
+
+      if (effect.is(setMaterializedExpansionEffect)) {
+        if (effect.value.epoch !== nextState.expansionEpoch) continue;
+        let materializedExpandedBlockNodeIds =
+          nextState.materializedExpandedBlockNodeIds;
+
+        for (const nodeId of effect.value.nodeIds) {
+          if (!nextState.requestedExpandedBlockNodeIds.has(nodeId)) continue;
+          if (materializedExpandedBlockNodeIds.has(nodeId)) continue;
+          if (materializedExpandedBlockNodeIds === nextState.materializedExpandedBlockNodeIds) {
+            materializedExpandedBlockNodeIds = new Set(materializedExpandedBlockNodeIds);
+          }
+          materializedExpandedBlockNodeIds.add(nodeId);
+        }
+
+        if (
+          materializedExpandedBlockNodeIds !==
+          nextState.materializedExpandedBlockNodeIds
+        ) {
+          nextState = {
+            ...nextState,
+            materializedExpandedBlockNodeIds,
+          };
+        }
+        continue;
+      }
+
+      if (effect.is(resolveExpansionBarrierEffect)) {
+        if (effect.value.epoch !== nextState.expansionEpoch) continue;
+        nextState = {
+          ...nextState,
+          pendingSelection: null,
+          expansionBarrierActive: false,
+        };
+        continue;
       }
     }
 
@@ -526,6 +786,38 @@ function estimateBlockPreviewHeightPx(
   return fontSizePx * 1.5;
 }
 
+function estimateBlockSourceHeightPx(
+  state: EditorState,
+  previewState: MathPreviewState,
+  node: MathNode
+): number {
+  const startLine = state.doc.lineAt(node.from).number;
+  const endLine = state.doc.lineAt(node.to).number;
+  const lineCount = Math.max(1, endLine - startLine + 1);
+  const fontSizePx = currentFontSizePx(previewState) ?? 16;
+  const lineHeightPx = fontSizePx * 1.5;
+  return lineCount * lineHeightPx;
+}
+
+function blockSpacerHeightPx(
+  state: EditorState,
+  previewState: MathPreviewState,
+  node: MathNode
+): number {
+  const previewHeight =
+    previewState.blockPreviewHeights.get(node.id) ??
+    estimateBlockPreviewHeightPx(previewState, node);
+
+  if (blockNodeSharesLineWithText(state, node)) {
+    return previewHeight;
+  }
+
+  return Math.max(
+    0,
+    previewHeight - estimateBlockSourceHeightPx(state, previewState, node)
+  );
+}
+
 function buildInlineMathDecorations(state: EditorState): DecorationSet {
   const previewState = state.field(mathPreviewStateField);
   const builder = new RangeSetBuilder<Decoration>();
@@ -575,19 +867,17 @@ function buildBlockSourceDecorations(state: EditorState): DecorationSet {
       node.to,
       Decoration.mark({ class: 'cm-typst-hidden-source' })
     );
-    if (blockNodeSharesLineWithText(state, node)) {
-      builder.add(
-        node.to,
-        node.to,
-        Decoration.widget({
-          widget: new BlockSlotWidget(
-            estimateBlockPreviewHeightPx(previewState, node)
-          ),
-          block: true,
-          side: 1,
-        })
-      );
-    }
+    builder.add(
+      node.to,
+      node.to,
+      Decoration.widget({
+        widget: new BlockSlotWidget(
+          blockSpacerHeightPx(state, previewState, node)
+        ),
+        block: true,
+        side: 1,
+      })
+    );
     lastTo = node.to;
   }
 
@@ -601,6 +891,7 @@ interface BlockOverlayItem {
   top: number;
   width: number;
   height: number;
+  measuredHeight: number;
 }
 
 function coordsAtNodeBoundary(
@@ -627,16 +918,15 @@ function measureBlockOverlayItems(
     const end = coordsAtNodeBoundary(view, node.to, -1);
     if (start == null || end == null) continue;
 
-    const anchorTop = blockNodeSharesLineWithText(view.state, node)
-      ? end.bottom
-      : start.top;
+    const measuredHeight =
+      previewState.blockPreviewHeights.get(node.id) ??
+      estimateBlockPreviewHeightPx(previewState, node);
+    const sharedLine = blockNodeSharesLineWithText(view.state, node);
+    const sourceHeight = Math.max(0, end.bottom - start.top);
+    const anchorTop = sharedLine ? end.bottom : start.top;
     const top = Math.max(
       0,
       anchorTop - scrollRect.top + view.scrollDOM.scrollTop
-    );
-    const bottom = Math.max(
-      top,
-      end.bottom - scrollRect.top + view.scrollDOM.scrollTop
     );
     items.push({
       nodeId: node.id,
@@ -644,7 +934,11 @@ function measureBlockOverlayItems(
       left: 0,
       top,
       width: view.scrollDOM.clientWidth,
-      height: Math.max(bottom - top, start.bottom - start.top),
+      height: Math.max(
+        measuredHeight,
+        sharedLine ? measuredHeight : sourceHeight
+      ),
+      measuredHeight,
     });
   }
 
@@ -654,8 +948,9 @@ function measureBlockOverlayItems(
 function applyBlockOverlayItems(
   overlayRoot: HTMLDivElement,
   items: readonly BlockOverlayItem[]
-) {
+): MeasuredBlockHeightUpdate[] {
   overlayRoot.replaceChildren();
+  const measuredHeights: MeasuredBlockHeightUpdate[] = [];
 
   for (const item of items) {
     const element = document.createElement('div');
@@ -667,7 +962,14 @@ function applyBlockOverlayItems(
     element.style.minHeight = `${item.height}px`;
     element.innerHTML = item.html;
     overlayRoot.appendChild(element);
+    const renderedHeight = Math.ceil(element.getBoundingClientRect().height);
+    measuredHeights.push({
+      nodeId: item.nodeId,
+      heightPx: renderedHeight > 0 ? renderedHeight : item.measuredHeight,
+    });
   }
+
+  return measuredHeights;
 }
 
 function createBlockMathOverlayPlugin(): Extension {
@@ -675,6 +977,7 @@ function createBlockMathOverlayPlugin(): Extension {
     class {
       private readonly overlayRoot: HTMLDivElement;
       private readonly previousScrollPosition: string;
+      private pendingMeasuredHeights: MeasuredBlockHeightUpdate[] = [];
 
       constructor(readonly view: EditorView) {
         this.overlayRoot = document.createElement('div');
@@ -710,8 +1013,154 @@ function createBlockMathOverlayPlugin(): Extension {
       private render() {
         this.view.requestMeasure({
           read: (view) => measureBlockOverlayItems(view, view.state.field(mathPreviewStateField)),
-          write: (items) => applyBlockOverlayItems(this.overlayRoot, items),
+          write: (items) => {
+            this.pendingMeasuredHeights = applyBlockOverlayItems(
+              this.overlayRoot,
+              items
+            );
+          },
         });
+
+        queueMicrotask(() => {
+          if (!this.view.dom.isConnected) return;
+          if (this.pendingMeasuredHeights.length === 0) return;
+
+          const updates = this.pendingMeasuredHeights;
+          this.pendingMeasuredHeights = [];
+          this.view.dispatch({
+            effects: setMeasuredBlockHeightsEffect.of(updates),
+          });
+        });
+      }
+    }
+  );
+}
+
+function blockGeometrySignature(
+  view: EditorView,
+  node: MathNode
+): string | null {
+  const start = coordsAtNodeBoundary(view, node.from, 1);
+  const end = coordsAtNodeBoundary(view, node.to, -1);
+  if (start == null || end == null) return null;
+
+  return [
+    Math.round(start.top),
+    Math.round(start.bottom),
+    Math.round(end.top),
+    Math.round(end.bottom),
+  ].join(':');
+}
+
+function createExpansionBarrierPlugin(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      private frame: number | null = null;
+      private geometryByNodeId = new Map<string, string>();
+      private trackedEpoch = -1;
+
+      constructor(readonly view: EditorView) {
+        this.requestCheck();
+      }
+
+      update(update: ViewUpdate) {
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          update.geometryChanged ||
+          update.startState.field(mathPreviewStateField) !==
+            update.state.field(mathPreviewStateField)
+        ) {
+          this.requestCheck();
+        }
+      }
+
+      destroy() {
+        if (this.frame != null) {
+          window.cancelAnimationFrame(this.frame);
+        }
+      }
+
+      private requestCheck() {
+        if (this.frame != null) return;
+        this.frame = window.requestAnimationFrame(() => {
+          this.frame = null;
+          this.checkBarrier();
+        });
+      }
+
+      private checkBarrier() {
+        const previewState = this.view.state.field(mathPreviewStateField);
+
+        if (!previewState.expansionBarrierActive) {
+          this.geometryByNodeId.clear();
+          this.trackedEpoch = -1;
+          return;
+        }
+
+        if (previewState.expansionEpoch !== this.trackedEpoch) {
+          this.trackedEpoch = previewState.expansionEpoch;
+          this.geometryByNodeId.clear();
+        }
+
+        const pendingNodeIds = [...previewState.requestedExpandedBlockNodeIds].filter(
+          (nodeId) => !previewState.materializedExpandedBlockNodeIds.has(nodeId)
+        );
+
+        if (pendingNodeIds.length === 0) {
+          if (previewState.pendingSelection != null) {
+            this.view.dispatch({
+              selection: previewState.pendingSelection,
+              effects: resolveExpansionBarrierEffect.of({
+                epoch: previewState.expansionEpoch,
+              }),
+              annotations: bypassExpansionBarrierAnnotation.of(true),
+              filter: false,
+              scrollIntoView: true,
+              userEvent: 'select',
+            });
+          }
+          return;
+        }
+
+        const materializedNodeIds: string[] = [];
+        let waitingForStability = false;
+
+        for (const nodeId of pendingNodeIds) {
+          const node = getNodeById(previewState.nodes, nodeId);
+          if (node == null || node.displayMode !== 'block') continue;
+
+          const signature = blockGeometrySignature(this.view, node);
+          if (signature == null) {
+            waitingForStability = true;
+            continue;
+          }
+
+          if (this.geometryByNodeId.get(nodeId) === signature) {
+            materializedNodeIds.push(nodeId);
+            continue;
+          }
+
+          this.geometryByNodeId.set(nodeId, signature);
+          waitingForStability = true;
+        }
+
+        if (materializedNodeIds.length > 0) {
+          this.view.dispatch({
+            effects: setMaterializedExpansionEffect.of({
+              epoch: previewState.expansionEpoch,
+              nodeIds: materializedNodeIds,
+            }),
+            annotations: bypassExpansionBarrierAnnotation.of(true),
+            filter: false,
+          });
+          return;
+        }
+
+        if (waitingForStability) {
+          this.requestCheck();
+        }
       }
     }
   );
@@ -877,6 +1326,65 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
 }
 
 export function typstRichMath(api: TypstParseAPI): Extension {
+  const expansionBarrierFilter = EditorState.transactionFilter.of((tr) => {
+    if (tr.annotation(bypassExpansionBarrierAnnotation) === true) {
+      return tr;
+    }
+    if (tr.docChanged || !selectionChanged(tr)) {
+      return tr;
+    }
+
+    const previewState = tr.startState.field(mathPreviewStateField);
+    const requestedNodeIds = collectRequestedBlockExpandedNodeIds(
+      previewState.nodes,
+      tr.newSelection
+    );
+
+    if (
+      allRequestedBlocksMaterialized(
+        requestedNodeIds,
+        previewState.materializedExpandedBlockNodeIds
+      )
+    ) {
+      return tr;
+    }
+
+    return makeBlockedSelectionTransaction(tr, previewState, requestedNodeIds);
+  });
+
+  const expansionBarrierExtender = EditorState.transactionExtender.of((tr) => {
+    if (tr.annotation(bypassExpansionBarrierAnnotation) === true) {
+      return null;
+    }
+    if (tr.docChanged || !selectionChanged(tr)) {
+      return null;
+    }
+
+    const previewState = tr.startState.field(mathPreviewStateField);
+    if (!previewState.expansionBarrierActive) {
+      return null;
+    }
+
+    const requestedNodeIds = collectRequestedBlockExpandedNodeIds(
+      previewState.nodes,
+      tr.newSelection
+    );
+    if (
+      !allRequestedBlocksMaterialized(
+        requestedNodeIds,
+        previewState.materializedExpandedBlockNodeIds
+      )
+    ) {
+      return null;
+    }
+
+    return {
+      effects: resolveExpansionBarrierEffect.of({
+        epoch: previewState.expansionEpoch,
+      }),
+    };
+  });
+
   const blockMathDecorationsField = StateField.define<DecorationSet>({
     create(state) {
       return buildBlockSourceDecorations(state);
@@ -914,8 +1422,11 @@ export function typstRichMath(api: TypstParseAPI): Extension {
 
   return [
     mathPreviewStateField,
+    expansionBarrierFilter,
+    expansionBarrierExtender,
     blockMathDecorationsField,
     createBlockMathOverlayPlugin(),
+    createExpansionBarrierPlugin(),
     inlineMathPreviewPlugin,
     createParseScheduler(api),
     createRenderScheduler(api),

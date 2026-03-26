@@ -231,6 +231,8 @@ export default function App() {
   .cm-typst-hidden-source {
     color: transparent !important;
     caret-color: transparent !important;
+    opacity: 0 !important;
+    text-shadow: none !important;
   }
 
   .cm-typst-hidden-source::selection {
@@ -267,6 +269,15 @@ export default function App() {
     font-weight: ${EDITOR_FONT_WEIGHT} !important;
     line-height: ${EDITOR_LINE_HEIGHT} !important;
     color: ${APP_FOREGROUND};
+  }
+
+  .cm-lineNumbers .cm-gutterElement {
+    font-family: "JetBrains Mono", monospace !important;
+    font-size: 12pt !important;
+    font-weight: 500 !important;
+    color: #aab6c5 !important;
+    padding: 0 12px 0 10px;
+    text-align: right;
   }
 
   .cm-editor {
