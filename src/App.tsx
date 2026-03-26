@@ -1,6 +1,7 @@
 import { useEffect, useState, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import CodeMirror from "@uiw/react-codemirror";
+import CodeMirror, { basicSetup } from "@uiw/react-codemirror";
+import { vim } from "@replit/codemirror-vim";
 import {
   typstRichMath,
   TypstAstNode,
@@ -144,6 +145,11 @@ export default function App() {
     if (!wasmReady) return [];
 
     return [
+      vim({ status: true }),
+      basicSetup({
+        highlightActiveLine: false,
+        highlightActiveLineGutter: false,
+      }),
       typstRichMath({
         debounceMs: 150,
         parse: async (source: string) => {
@@ -292,6 +298,36 @@ export default function App() {
     background: #252b39;
     border-right: 1px solid rgba(214, 222, 235, 0.08);
   }
+
+  .cm-vim-panel {
+    background: #1b2130;
+    color: #cdd8e6;
+    border-top: 1px solid rgba(214, 222, 235, 0.08);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11pt;
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    box-sizing: border-box;
+  }
+
+  .cm-vim-panel input {
+    background: transparent;
+    color: inherit;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    margin: 0;
+  }
+
+  .cm-vim-panel input:focus {
+    outline: none;
+  }
+
+  .cm-vim-message {
+    color: #f6bd60;
+  }
   
 .typst-display-math {
   text-align: center;
@@ -321,10 +357,7 @@ export default function App() {
         value={INITIAL_DOC}
         height="100%"
         theme="dark"
-        basicSetup={{
-          highlightActiveLine: false,
-          highlightActiveLineGutter: false,
-        }}
+        basicSetup={false}
         extensions={extensions}
         style={{ height: "100%" }}
       />
