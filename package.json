@@ -25,7 +25,8 @@
     "@tauri-apps/plugin-opener": "^2",
     "@uiw/react-codemirror": "^4.25.8",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "typst-preview-backend": "workspace:*"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

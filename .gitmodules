@@ -1,0 +1,3 @@
+[submodule "modules/typst-preview-backend"]
+	path = modules/typst-preview-backend
+	url = https://github.com/pxwg/typst-preview-backend.git

@@ -5,6 +5,21 @@
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "typst-preview-backend": [
+        "modules/typst-preview-backend/src/index.ts"
+      ],
+      "typst-preview-backend/mathPreviewModule": [
+        "modules/typst-preview-backend/src/mathPreviewModule.ts"
+      ],
+      "typst-preview-backend/mathRenderer": [
+        "modules/typst-preview-backend/src/mathRenderer/index.ts"
+      ],
+      "typst-preview-backend/mathSyntax": [
+        "modules/typst-preview-backend/src/mathSyntax/index.ts"
+      ]
+    },
 
     /* Bundler mode */
     "moduleResolution": "bundler",
@@ -20,6 +35,6 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"],
+  "include": ["src", "modules/typst-preview-backend/src"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

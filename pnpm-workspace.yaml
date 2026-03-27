@@ -1,2 +1,6 @@
+packages:
+  - "modules/*"
+  - "packages/*"
+
 allowBuilds:
   esbuild: false

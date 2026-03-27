@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import CodeMirror, { basicSetup } from "@uiw/react-codemirror";
 import { Vim, getCM, vim } from "@replit/codemirror-vim";
 import { Prec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
   typstRichMath,
-  type TypstAstNode,
+  type RenderedMathPayload,
   type TypstRenderContext,
 } from "./typstPreview";
-import { $typst } from "@myriaddreamin/typst.ts";
-import compilerWasmUrl from "@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm?url";
-import rendererWasmUrl from "@myriaddreamin/typst-ts-renderer/pkg/typst_ts_renderer_bg.wasm?url";
+import { getTypstMathRenderer } from "./mathRenderer/engine";
+import { createTauriMathSyntaxAnalyzer } from "./mathSyntax/tauriAnalyzer";
+import { TypstMathPreviewModule, createTypstMathRenderStyle } from "./mathPreviewModule";
+import { toTypstAstNodeLike } from "./mathSyntax/types";
 import {
   loadLspConfig,
   readTextFile,
@@ -23,59 +23,13 @@ import {
 
 const TYPST_TEXT_FONT = "Source Serif 4";
 const TYPST_MATH_FONT = "Libertinus Math";
-const EDITOR_FONT_SIZE_PT = 18;
+const EDITOR_FONT_SIZE_PT = 13;
 const EDITOR_LINE_HEIGHT = 1.5;
 const EDITOR_FONT_WEIGHT = 100;
 const APP_BACKGROUND = "#1f2430";
 const APP_FOREGROUND = "#d6deeb";
 const PANEL_BACKGROUND = "#171c26";
 const PANEL_BORDER = "rgba(214, 222, 235, 0.08)";
-
-const TYPST_PREAMBLE = `
-#set page(width: auto, height: auto, margin: 0pt)
-#set text(font: "${TYPST_TEXT_FONT}")
-
-#let math-bot-label = label("_math_bot_")
-#let math-ref-bot-label = label("_math_ref_bot_")
-
-#let y-shifts = state("y-shifts", ())
-#let inline-math-count = counter("inline-math-count")
-
-#let shift-inline-math(body) = context {
-  let formula-cnt = inline-math-count.get().first()
-  inline-math-count.step()
-  let wrapper = text.with(top-edge: "bounds", bottom-edge: "bounds")
-
-  let content = wrapper(
-    math.attach(math.limits(body.body), b: pad([#none#math-bot-label], -1em))
-      + sym.wj
-      + math.attach(math.limits([#none]), b: pad([#none#math-ref-bot-label], -1em))
-  )
-
-  let shift-val = calc.round(y-shifts.final().at(formula-cnt, default: 0pt) / text.size, digits: 3)
-
-  content + link("yshift:" + str(shift-val))[#box(width: 0pt, height: 0pt)]
-}
-
-#let math-export-template(doc) = {
-  doc
-  context {
-    let math-bots = query(math-bot-label)
-    let math-ref-bots = query(math-ref-bot-label)
-    if math-bots.len() == inline-math-count.get().first() {
-      let new-y-shifts = math-bots
-        .zip(math-ref-bots, exact: true)
-        .map(pair => {
-          let (math-bot, math-ref-bot) = pair
-          return math-bot.location().position().y - math-ref-bot.location().position().y
-        })
-      y-shifts.update(old => new-y-shifts)
-    }
-  }
-}
-
-#show: math-export-template
-`;
 
 const INITIAL_DOC = `Inline math: $x^2 + y^2$
 
@@ -87,56 +41,24 @@ $
 Spaced block: $ a = b $
 `;
 
-const renderCache = new Map<string, string>();
-const CSS_PX_TO_TYPT_PT = 0.75;
+const renderCache = new Map<string, RenderedMathPayload>();
+const renderPromises = new Map<string, Promise<RenderedMathPayload>>();
+const MAX_RENDER_CACHE_ENTRIES = 256;
+const typstMathRenderer = getTypstMathRenderer();
+const typstMathPreviewModule = new TypstMathPreviewModule(
+  createTauriMathSyntaxAnalyzer(),
+  typstMathRenderer,
+  {
+    textFont: TYPST_TEXT_FONT,
+    mathFont: TYPST_MATH_FONT,
+  },
+);
 
 type DocumentState = {
   uri: string;
   path: string | null;
   text: string;
 };
-
-function extractSvgDimension(svgTag: string, attr: string): number | null {
-  const directMatch = svgTag.match(new RegExp(`\\s${attr}="([0-9.]+)(?:pt)?"`));
-  if (directMatch) {
-    const value = Number.parseFloat(directMatch[1]);
-    if (Number.isFinite(value)) return value;
-  }
-
-  const dataMatch = svgTag.match(new RegExp(`\\sdata-${attr}="([0-9.]+)"`));
-  if (dataMatch) {
-    const value = Number.parseFloat(dataMatch[1]);
-    if (Number.isFinite(value)) return value;
-  }
-
-  return null;
-}
-
-function addSvgEmSizing(svg: string, fontSizePt: number): string {
-  const svgTagMatch = svg.match(/<svg\b[^>]*>/);
-  if (!svgTagMatch || fontSizePt <= 0) return svg;
-
-  const svgTag = svgTagMatch[0];
-  const widthPt = extractSvgDimension(svgTag, "width");
-  const heightPt = extractSvgDimension(svgTag, "height");
-  if (widthPt == null || heightPt == null) return svg;
-
-  const widthEm = Number((widthPt / fontSizePt).toFixed(6));
-  const heightEm = Number((heightPt / fontSizePt).toFixed(6));
-
-  return svg.replace(/<svg\b([^>]*)>/, (fullMatch, attrs: string) => {
-    const styleMatch = attrs.match(/\sstyle="([^"]*)"/);
-    const nextStyle = styleMatch
-      ? `${styleMatch[1].trim().replace(/;?$/, ";")} width: ${widthEm}em; height: ${heightEm}em;`
-      : `width: ${widthEm}em; height: ${heightEm}em;`;
-
-    if (styleMatch) {
-      return fullMatch.replace(styleMatch[0], ` style="${nextStyle}"`);
-    }
-
-    return `<svg${attrs} style="${nextStyle}">`;
-  });
-}
 
 function decodePathFromUri(uri: string): string | null {
   return uri.startsWith("file://") ? uriToDisplayPath(uri) : null;
@@ -145,6 +67,39 @@ function decodePathFromUri(uri: string): string | null {
 function isVimInsertMode(view: EditorView): boolean {
   const cm = getCM(view);
   return Boolean(cm?.state.vim?.insertMode);
+}
+
+function getCachedRender(key: string): RenderedMathPayload | undefined {
+  const cached = renderCache.get(key);
+  if (cached == null) return undefined;
+
+  renderCache.delete(key);
+  renderCache.set(key, cached);
+  return cached;
+}
+
+function setCachedRender(key: string, rendered: RenderedMathPayload): void {
+  if (renderCache.has(key)) {
+    renderCache.delete(key);
+  }
+  renderCache.set(key, rendered);
+
+  while (renderCache.size > MAX_RENDER_CACHE_ENTRIES) {
+    const oldestKey = renderCache.keys().next().value;
+    if (oldestKey == null) break;
+    renderCache.delete(oldestKey);
+  }
+}
+
+function buildRenderCacheKey(
+  snippet: string,
+  isBlock: boolean,
+  textColor: string,
+  fontSizePt: number
+): string {
+  return [isBlock ? "block" : "inline", textColor, fontSizePt, snippet].join(
+    ":"
+  );
 }
 
 const vimImeGuard = Prec.highest(
@@ -174,7 +129,6 @@ const vimImeGuard = Prec.highest(
 );
 
 export default function App() {
-  const [wasmReady, setWasmReady] = useState(false);
   const [lspFleet, setLspFleet] = useState<LspFleet | null>(null);
   const [lspLanguageId, setLspLanguageId] = useState("typst");
   const [documentState, setDocumentState] = useState<DocumentState>({
@@ -204,20 +158,6 @@ export default function App() {
   useEffect(() => {
     Vim.unmap("<C-n>", "insert");
     Vim.unmap("<C-p>", "insert");
-  }, []);
-
-  useEffect(() => {
-    async function initTypst() {
-      try {
-        $typst.setCompilerInitOptions({ getModule: () => compilerWasmUrl });
-        $typst.setRendererInitOptions({ getModule: () => rendererWasmUrl });
-        await $typst.svg({ mainContent: " " });
-        setWasmReady(true);
-      } catch (error) {
-        console.error("Failed to init Typst Wasm", error);
-      }
-    }
-    void initTypst();
   }, []);
 
   useEffect(() => {
@@ -339,64 +279,56 @@ export default function App() {
       result.push(lspFleet.extension(documentState.uri, lspLanguageId));
     }
 
-    if (!wasmReady) return result;
-
     result.push(
       typstRichMath({
         debounceMs: 150,
         parse: async (source: string) => {
-          return invoke<TypstAstNode[]>("parse_typst_ast", { source });
+          const nodes = await typstMathPreviewModule.analyze(source);
+          return nodes.map(toTypstAstNodeLike);
         },
         renderMath: async (
           snippet: string,
           isBlock: boolean,
           context: TypstRenderContext,
-        ) => {
-          let typstColor = "rgb(233, 213, 255)";
-          const match = context.cssColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-          if (match) typstColor = `rgb(${match[1]}, ${match[2]}, ${match[3]})`;
+        ): Promise<RenderedMathPayload> => {
+          const style = createTypstMathRenderStyle(context, {
+            textFont: TYPST_TEXT_FONT,
+            mathFont: TYPST_MATH_FONT,
+          });
+          const cacheKey = buildRenderCacheKey(
+            snippet,
+            isBlock,
+            style.textColor,
+            style.fontSizePt
+          );
+          const cached = getCachedRender(cacheKey);
+          if (cached != null) return cached;
 
-          const typePrefix = isBlock ? "block" : "inline";
-          const fontSizePt = context.fontSizePx * CSS_PX_TO_TYPT_PT;
-          const fontSizePtRounded = Number(fontSizePt.toFixed(3));
-          const cacheKey = [typePrefix, typstColor, fontSizePtRounded, snippet].join(":");
+          const pending = renderPromises.get(cacheKey);
+          if (pending != null) return pending;
 
-          if (renderCache.has(cacheKey)) return renderCache.get(cacheKey)!;
+          const renderPromise = typstMathRenderer
+            .render({
+              snippet,
+              isBlock,
+              style,
+            })
+            .then((rendered) => {
+              setCachedRender(cacheKey, rendered);
+              return rendered;
+            })
+            .finally(() => {
+              renderPromises.delete(cacheKey);
+            });
 
-          const dynamicTypographyConfig = [
-            `#set text(font: "${TYPST_TEXT_FONT}", size: ${fontSizePtRounded}pt)`,
-            `#show math.equation: set text(font: "${TYPST_MATH_FONT}", size: ${fontSizePtRounded}pt)`,
-          ].join("\n") + "\n";
-          const dynamicColorConfig = `#set text(fill: ${typstColor})\n`;
-          const typstContent = isBlock ? snippet : `#shift-inline-math(${snippet})`;
-          const fullTypstCode = `${TYPST_PREAMBLE}\n${dynamicTypographyConfig}${dynamicColorConfig}${typstContent}`;
-
-          try {
-            let resultSvg = await $typst.svg({ mainContent: fullTypstCode });
-            let shiftEm = "0";
-            const shiftMatch = resultSvg.match(/href="yshift:([0-9.\-]+)"/);
-            if (shiftMatch) {
-              shiftEm = shiftMatch[1];
-              resultSvg = resultSvg.replace(/<a[^>]*href="yshift:[^"]*"[^>]*>[\s\S]*?<\/a>/g, "");
-            }
-            resultSvg = addSvgEmSizing(resultSvg, fontSizePtRounded);
-
-            const finalHtml = isBlock
-              ? `<div class="typst-display-math">${resultSvg}</div>`
-              : `<span class="typst-inline-math" style="vertical-align: -${shiftEm}em;">${resultSvg}</span>`;
-
-            renderCache.set(cacheKey, finalHtml);
-            return finalHtml;
-          } catch (error) {
-            console.error("Typst render failed", error);
-            return `<span style="color: #ef4444; border: 1px dashed #ef4444; padding: 2px 4px;">Error</span>`;
-          }
+          renderPromises.set(cacheKey, renderPromise);
+          return renderPromise;
         },
       }),
     );
 
     return result;
-  }, [documentState.uri, lspFleet, lspLanguageId, wasmReady]);
+  }, [documentState.uri, lspFleet, lspLanguageId]);
 
   return (
     <div style={{ height: "100vh", background: APP_BACKGROUND, padding: "18px" }}>
