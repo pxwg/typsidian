@@ -150,7 +150,10 @@ fn log_file_path() -> Result<PathBuf, String> {
     }
 
     if let Some(home) = std::env::var_os("HOME") {
-        return Ok(PathBuf::from(home).join(".local").join("share").join(XDG_DATA_SUFFIX));
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join(XDG_DATA_SUFFIX));
     }
 
     Err("failed to determine XDG data directory for LSP log".to_string())
@@ -164,7 +167,10 @@ fn append_lsp_log_line(line: &str) {
 
     if let Some(parent) = log_path.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
-            eprintln!("failed to create LSP log directory {}: {err}", parent.display());
+            eprintln!(
+                "failed to create LSP log directory {}: {err}",
+                parent.display()
+            );
             return;
         }
     }
@@ -191,7 +197,8 @@ fn encode_uri_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len());
     for byte in raw.bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
         if is_unreserved {
             encoded.push(byte as char);
         } else {
@@ -213,9 +220,9 @@ fn path_to_file_uri(path: &Path) -> Result<String, String> {
             .map_err(|err| format!("failed to canonicalize path {}: {err}", absolute.display()))?
     } else if let Some(parent) = absolute.parent() {
         if parent.exists() {
-            let canonical_parent = parent
-                .canonicalize()
-                .map_err(|err| format!("failed to canonicalize path {}: {err}", parent.display()))?;
+            let canonical_parent = parent.canonicalize().map_err(|err| {
+                format!("failed to canonicalize path {}: {err}", parent.display())
+            })?;
             if let Some(file_name) = absolute.file_name() {
                 canonical_parent.join(file_name)
             } else {
@@ -283,7 +290,10 @@ fn resolve_uri(uri: &Option<String>, path: &Option<String>) -> Result<Option<Str
     }
 }
 
-fn resolve_document_path(uri: &Option<String>, path: &Option<String>) -> Result<Option<String>, String> {
+fn resolve_document_path(
+    uri: &Option<String>,
+    path: &Option<String>,
+) -> Result<Option<String>, String> {
     match (path, uri) {
         (Some(path), _) => Ok(Some(resolve_path(path)?.to_string_lossy().to_string())),
         (None, Some(uri)) if uri.starts_with("file://") => {
@@ -309,7 +319,10 @@ fn load_lsp_config_file(app: &AppHandle) -> Result<Option<LspConfigFile>, String
     Ok(None)
 }
 
-fn resolve_server_config(index: usize, config: LspServerConfig) -> Result<ResolvedLspServerConfig, String> {
+fn resolve_server_config(
+    index: usize,
+    config: LspServerConfig,
+) -> Result<ResolvedLspServerConfig, String> {
     let root_uri = resolve_uri(&config.root_uri, &config.root_path)?;
     let document_uri = resolve_uri(&config.document_uri, &config.document_path)?;
     let document_path = resolve_document_path(&config.document_uri, &config.document_path)?;
@@ -386,9 +399,12 @@ fn read_message(reader: &mut BufReader<impl Read>) -> Result<Option<Value>, Stri
         }
     }
 
-    let content_length = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
+    let content_length =
+        content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
     let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).map_err(|err| err.to_string())?;
+    reader
+        .read_exact(&mut body)
+        .map_err(|err| err.to_string())?;
     let message = serde_json::from_slice::<Value>(&body).map_err(|err| err.to_string())?;
     Ok(Some(message))
 }
@@ -538,7 +554,8 @@ fn spawn_reader_thread(
                         continue;
                     }
 
-                    if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+                    if message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
                     {
                         if let Some(params) = message.get("params") {
                             if let Ok(mut payload) =
@@ -555,7 +572,12 @@ fn spawn_reader_thread(
                     break;
                 }
                 Err(err) => {
-                    emit_status(&app, &server_id, "error", format!("LSP reader error: {err}"));
+                    emit_status(
+                        &app,
+                        &server_id,
+                        "error",
+                        format!("LSP reader error: {err}"),
+                    );
                     break;
                 }
             }
@@ -573,7 +595,12 @@ fn spawn_stderr_thread(app: AppHandle, server_id: String, stderr: impl Read + Se
                 Ok(0) => break,
                 Ok(_) => emit_status(&app, &server_id, "stderr", line.trim_end().to_string()),
                 Err(err) => {
-                    emit_status(&app, &server_id, "error", format!("LSP stderr error: {err}"));
+                    emit_status(
+                        &app,
+                        &server_id,
+                        "error",
+                        format!("LSP stderr error: {err}"),
+                    );
                     break;
                 }
             }
@@ -603,11 +630,23 @@ pub fn lsp_start(
     let mut child = command
         .spawn()
         .map_err(|err| format!("failed to spawn {}: {err}", config.command))?;
-    let stdin = child.stdin.take().ok_or_else(|| "failed to capture lsp stdin".to_string())?;
-    let stdout = child.stdout.take().ok_or_else(|| "failed to capture lsp stdout".to_string())?;
-    let stderr = child.stderr.take().ok_or_else(|| "failed to capture lsp stderr".to_string())?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to capture lsp stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture lsp stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to capture lsp stderr".to_string())?;
 
-    let pending = Arc::new(Mutex::new(HashMap::<u64, mpsc::Sender<Result<Value, String>>>::new()));
+    let pending = Arc::new(Mutex::new(HashMap::<
+        u64,
+        mpsc::Sender<Result<Value, String>>,
+    >::new()));
     spawn_reader_thread(app.clone(), server_id.clone(), stdout, pending.clone());
     spawn_stderr_thread(app.clone(), server_id.clone(), stderr);
 
@@ -665,7 +704,12 @@ pub fn lsp_start(
         .map_err(|_| "failed to lock lsp manager".to_string())?
         .insert(server_id.clone(), process);
 
-    emit_status(&app, &server_id, "started", format!("LSP initialized: {}", initialize_result));
+    emit_status(
+        &app,
+        &server_id,
+        "started",
+        format!("LSP initialized: {}", initialize_result),
+    );
     Ok(())
 }
 
@@ -675,7 +719,11 @@ pub fn lsp_stop(manager: State<'_, LspManager>, server_id: Option<String>) -> Re
 }
 
 #[tauri::command]
-pub fn lsp_send(manager: State<'_, LspManager>, server_id: String, message: String) -> Result<(), String> {
+pub fn lsp_send(
+    manager: State<'_, LspManager>,
+    server_id: String,
+    message: String,
+) -> Result<(), String> {
     let payload = serde_json::from_str::<Value>(&message).map_err(|err| err.to_string())?;
     manager.with_process(&server_id, |process| process.send_payload(&payload))
 }
