@@ -7,10 +7,8 @@ import {
   typstRichMath,
   type RenderedMathPayload,
   type TypstRenderContext,
-} from "./typstPreview";
-import { getTypstMathRenderer } from "./mathRenderer/engine";
-import { createTauriMathSyntaxAnalyzer } from "./mathSyntax/tauriAnalyzer";
-import { TypstMathPreviewModule, createTypstMathRenderStyle } from "./mathPreviewModule";
+} from "./editorAdapters/codemirror";
+import { getTauriTypstPreviewBackend } from "./hostAdapters/tauri";
 import { toTypstAstNodeLike } from "./mathSyntax/types";
 import {
   loadLspConfig,
@@ -41,13 +39,7 @@ $
 Spaced block: $ a = b $
 `;
 
-const renderCache = new Map<string, RenderedMathPayload>();
-const renderPromises = new Map<string, Promise<RenderedMathPayload>>();
-const MAX_RENDER_CACHE_ENTRIES = 256;
-const typstMathRenderer = getTypstMathRenderer();
-const typstMathPreviewModule = new TypstMathPreviewModule(
-  createTauriMathSyntaxAnalyzer(),
-  typstMathRenderer,
+const typstPreviewBackend = getTauriTypstPreviewBackend(
   {
     textFont: TYPST_TEXT_FONT,
     mathFont: TYPST_MATH_FONT,
@@ -67,39 +59,6 @@ function decodePathFromUri(uri: string): string | null {
 function isVimInsertMode(view: EditorView): boolean {
   const cm = getCM(view);
   return Boolean(cm?.state.vim?.insertMode);
-}
-
-function getCachedRender(key: string): RenderedMathPayload | undefined {
-  const cached = renderCache.get(key);
-  if (cached == null) return undefined;
-
-  renderCache.delete(key);
-  renderCache.set(key, cached);
-  return cached;
-}
-
-function setCachedRender(key: string, rendered: RenderedMathPayload): void {
-  if (renderCache.has(key)) {
-    renderCache.delete(key);
-  }
-  renderCache.set(key, rendered);
-
-  while (renderCache.size > MAX_RENDER_CACHE_ENTRIES) {
-    const oldestKey = renderCache.keys().next().value;
-    if (oldestKey == null) break;
-    renderCache.delete(oldestKey);
-  }
-}
-
-function buildRenderCacheKey(
-  snippet: string,
-  isBlock: boolean,
-  textColor: string,
-  fontSizePt: number
-): string {
-  return [isBlock ? "block" : "inline", textColor, fontSizePt, snippet].join(
-    ":"
-  );
 }
 
 const vimImeGuard = Prec.highest(
@@ -283,7 +242,7 @@ export default function App() {
       typstRichMath({
         debounceMs: 150,
         parse: async (source: string) => {
-          const nodes = await typstMathPreviewModule.analyze(source);
+          const nodes = await typstPreviewBackend.analyze(source);
           return nodes.map(toTypstAstNodeLike);
         },
         renderMath: async (
@@ -291,38 +250,7 @@ export default function App() {
           isBlock: boolean,
           context: TypstRenderContext,
         ): Promise<RenderedMathPayload> => {
-          const style = createTypstMathRenderStyle(context, {
-            textFont: TYPST_TEXT_FONT,
-            mathFont: TYPST_MATH_FONT,
-          });
-          const cacheKey = buildRenderCacheKey(
-            snippet,
-            isBlock,
-            style.textColor,
-            style.fontSizePt
-          );
-          const cached = getCachedRender(cacheKey);
-          if (cached != null) return cached;
-
-          const pending = renderPromises.get(cacheKey);
-          if (pending != null) return pending;
-
-          const renderPromise = typstMathRenderer
-            .render({
-              snippet,
-              isBlock,
-              style,
-            })
-            .then((rendered) => {
-              setCachedRender(cacheKey, rendered);
-              return rendered;
-            })
-            .finally(() => {
-              renderPromises.delete(cacheKey);
-            });
-
-          renderPromises.set(cacheKey, renderPromise);
-          return renderPromise;
+          return typstPreviewBackend.renderMath(snippet, isBlock, context);
         },
       }),
     );
