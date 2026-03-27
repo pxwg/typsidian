@@ -1,5 +1,7 @@
 import {
   TypstMathPreviewModule,
+  type MathPreviewDocumentResult,
+  type MathPreviewReplacement,
   createTypstMathRenderStyle,
   type TypstPreviewRenderContext,
 } from "../../mathPreviewModule";
@@ -41,6 +43,20 @@ class TauriTypstPreviewBackend {
 
   analyze(source: string): Promise<MathSyntaxNode[]> {
     return this.previewModule.analyze(source);
+  }
+
+  analyzeAndRender(
+    source: string,
+    context: TypstPreviewRenderContext,
+  ): Promise<MathPreviewDocumentResult> {
+    return this.previewModule.analyzeAndRender({ source, context });
+  }
+
+  renderNodes(
+    nodes: MathSyntaxNode[],
+    context: TypstPreviewRenderContext,
+  ): Promise<MathPreviewReplacement[]> {
+    return this.previewModule.renderNodes({ nodes, context });
   }
 
   async renderMath(

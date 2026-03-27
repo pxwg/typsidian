@@ -9,7 +9,6 @@ import {
   type TypstRenderContext,
 } from "./editorAdapters/codemirror";
 import { getTauriTypstPreviewBackend } from "./hostAdapters/tauri";
-import { toTypstAstNodeLike } from "./mathSyntax/types";
 import {
   loadLspConfig,
   readTextFile,
@@ -241,10 +240,7 @@ export default function App() {
     result.push(
       typstRichMath({
         debounceMs: 150,
-        parse: async (source: string) => {
-          const nodes = await typstPreviewBackend.analyze(source);
-          return nodes.map(toTypstAstNodeLike);
-        },
+        analyze: async (source: string) => typstPreviewBackend.analyze(source),
         renderMath: async (
           snippet: string,
           isBlock: boolean,

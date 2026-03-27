@@ -1,17 +1,8 @@
 import { ChangeDesc, EditorSelection, Text } from '@codemirror/state';
+import type { MathSyntaxNode } from '../../mathSyntax/types';
 
 export type MathNodeId = string;
 export type DocRevision = number;
-
-export interface TypstAstNode {
-  range_id: string;
-  type: string;
-  from: number;
-  to: number;
-  snippet: string;
-  is_block: boolean;
-  content_hash: string;
-}
 
 export interface MathNode {
   id: MathNodeId;
@@ -90,13 +81,13 @@ export function hashString(value: string): string {
   return (hash >>> 0).toString(16);
 }
 
-function scoreNodeReuse(previous: MathNode, nextNode: TypstAstNode): number {
+function scoreNodeReuse(previous: MathNode, nextNode: MathSyntaxNode): number {
   const sameDisplayMode =
-    previous.displayMode === (nextNode.is_block ? 'block' : 'inline');
+    previous.displayMode === (nextNode.isBlock ? 'block' : 'inline');
   if (!sameDisplayMode) return Number.NEGATIVE_INFINITY;
 
   const overlaps = previous.from < nextNode.to && previous.to > nextNode.from;
-  const sameHash = previous.contentHash === nextNode.content_hash;
+  const sameHash = previous.contentHash === nextNode.contentHash;
   const sameSource = previous.source === nextNode.snippet;
   const distance =
     Math.abs(previous.from - nextNode.from) +
@@ -113,7 +104,7 @@ function scoreNodeReuse(previous: MathNode, nextNode: TypstAstNode): number {
 
 export function reconcileMathNodes(
   previousNodes: readonly MathNode[],
-  parsedNodes: readonly TypstAstNode[],
+  parsedNodes: readonly MathSyntaxNode[],
   revision: DocRevision,
   nextNodeOrdinal: number
 ): ReconcileResult {
@@ -144,12 +135,12 @@ export function reconcileMathNodes(
 
     nodes.push({
       id: nodeId,
-      rangeId: parsedNode.range_id,
+      rangeId: parsedNode.id,
       from: parsedNode.from,
       to: parsedNode.to,
       source: parsedNode.snippet,
-      displayMode: parsedNode.is_block ? 'block' : 'inline',
-      contentHash: parsedNode.content_hash,
+      displayMode: parsedNode.isBlock ? 'block' : 'inline',
+      contentHash: parsedNode.contentHash,
       revision,
     });
   }
@@ -178,8 +169,8 @@ export function collectChangedRegions(
 export function scanMathShellNodes(
   source: string,
   regions: readonly ChangedRegion[]
-): TypstAstNode[] {
-  const shells: TypstAstNode[] = [];
+): MathSyntaxNode[] {
+  const shells: MathSyntaxNode[] = [];
 
   for (const region of regions) {
     const slice = source.slice(region.from, region.to);
@@ -206,13 +197,12 @@ export function scanMathShellNodes(
         (inner.length > 0 && /^\s/.test(inner) && /\s$/.test(inner));
 
       shells.push({
-        range_id: `shell:${openOffset}:${absoluteIndex + 1}`,
-        type: 'equation',
+        id: `shell:${openOffset}:${absoluteIndex + 1}`,
         from: openOffset,
         to: absoluteIndex + 1,
         snippet,
-        is_block: isBlock,
-        content_hash: hashString(snippet),
+        isBlock,
+        contentHash: hashString(snippet),
       });
       openOffset = null;
     }
@@ -221,13 +211,12 @@ export function scanMathShellNodes(
       const snippet = source.slice(openOffset, region.to);
       if (snippet.startsWith('$')) {
         shells.push({
-          range_id: `shell-open:${openOffset}:${region.to}`,
-          type: 'equation',
+          id: `shell-open:${openOffset}:${region.to}`,
           from: openOffset,
           to: region.to,
           snippet,
-          is_block: false,
-          content_hash: hashString(snippet),
+          isBlock: false,
+          contentHash: hashString(snippet),
         });
       }
     }
@@ -238,7 +227,7 @@ export function scanMathShellNodes(
 
 export function mergeShellNodes(
   existingNodes: readonly MathNode[],
-  shellNodes: readonly TypstAstNode[],
+  shellNodes: readonly MathSyntaxNode[],
   revision: DocRevision,
   nextNodeOrdinal: number
 ): ReconcileResult {

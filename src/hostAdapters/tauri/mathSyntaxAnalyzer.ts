@@ -1,8 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import type { MathSyntaxAnalyzer, MathSyntaxNode, TypstAstNode } from "../../mathSyntax/types";
+import type {
+  MathSyntaxAnalyzer,
+  MathSyntaxNode,
+  MathSyntaxTransportNode,
+} from "../../mathSyntax/types";
 
-function mapTypstAstNode(node: TypstAstNode): MathSyntaxNode {
+function mapTransportNode(node: MathSyntaxTransportNode): MathSyntaxNode {
   return {
     id: node.range_id,
     from: node.from,
@@ -16,8 +20,8 @@ function mapTypstAstNode(node: TypstAstNode): MathSyntaxNode {
 export function createTauriMathSyntaxAnalyzer(): MathSyntaxAnalyzer {
   return {
     async analyze(source: string): Promise<MathSyntaxNode[]> {
-      const nodes = await invoke<TypstAstNode[]>("parse_typst_ast", { source });
-      return nodes.map(mapTypstAstNode);
+      const nodes = await invoke<MathSyntaxTransportNode[]>("parse_typst_ast", { source });
+      return nodes.map(mapTransportNode);
     },
   };
 }

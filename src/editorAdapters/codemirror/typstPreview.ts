@@ -32,13 +32,13 @@ import {
   selectionTouchesNode,
   tokenizeTypstMath,
   MathTokenType,
-  TypstAstNode,
 } from './mathPreviewModel';
+import type { MathSyntaxNode } from '../../mathSyntax/types';
 
-export type { TypstAstNode } from './mathPreviewModel';
+export type { MathSyntaxNode } from '../../mathSyntax/types';
 
-export interface TypstParseAPI {
-  parse(source: string): Promise<TypstAstNode[]>;
+export interface MathPreviewEditorAPI {
+  analyze(source: string): Promise<MathSyntaxNode[]>;
   renderMath: (
     snippet: string,
     isBlock: boolean,
@@ -136,7 +136,7 @@ function renderContextHash(context: TypstRenderContext): string {
   return `${context.cssColor}:${Number(context.fontSizePx.toFixed(3))}`;
 }
 
-const setParsedNodesEffect = StateEffect.define<TypstAstNode[]>();
+const setParsedNodesEffect = StateEffect.define<MathSyntaxNode[]>();
 const setRenderedMathEffect = StateEffect.define<RenderedMathUpdate[]>();
 const setContextHashEffect = StateEffect.define<string>();
 const setMeasuredBlockHeightsEffect =
@@ -1237,7 +1237,7 @@ function createExpansionBarrierPlugin(): Extension {
   );
 }
 
-function createParseScheduler(api: TypstParseAPI): Extension {
+function createParseScheduler(api: MathPreviewEditorAPI): Extension {
   return ViewPlugin.fromClass(
     class {
       private timer: number | null = null;
@@ -1268,7 +1268,7 @@ function createParseScheduler(api: TypstParseAPI): Extension {
         const source = this.view.state.doc.toString();
         this.timer = window.setTimeout(async () => {
           try {
-            const nodes = await api.parse(source);
+            const nodes = await api.analyze(source);
             if (serial !== this.parseSerial) return;
             if (this.view.state.doc.toString() !== source) return;
             this.view.dispatch({ effects: setParsedNodesEffect.of(nodes) });
@@ -1287,7 +1287,7 @@ function isNodeVisible(view: EditorView, node: MathNode): boolean {
   );
 }
 
-function createRenderScheduler(api: TypstParseAPI): Extension {
+function createRenderScheduler(api: MathPreviewEditorAPI): Extension {
   return ViewPlugin.fromClass(
     class {
       private pending = new Map<string, string>();
@@ -1597,7 +1597,7 @@ function buildMathSourceHighlightDecorations(
   return builder.finish();
 }
 
-export function typstRichMath(api: TypstParseAPI): Extension {
+export function typstRichMath(api: MathPreviewEditorAPI): Extension {
   const expansionBarrierFilter = EditorState.transactionFilter.of((tr) => {
     if (tr.annotation(bypassExpansionBarrierAnnotation) === true) {
       return tr;
