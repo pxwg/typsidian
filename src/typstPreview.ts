@@ -18,7 +18,6 @@ import {
   Transaction,
 } from '@codemirror/state';
 import {
-  collectSelectionRevealNodeIds,
   computeDollarAutoPairEdits,
   computeDocChangedNodes,
   DocRevision,
@@ -1333,123 +1332,13 @@ function createRenderScheduler(api: TypstParseAPI): Extension {
 
 function createMathInteractionHandlers(): Extension {
   return EditorView.domEventHandlers({
-    compositionstart(_event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const main = view.state.selection.main;
-      const node = findMathNodeBySelection(previewState.nodes, main.from, main.to, {
-        includeCaretBoundaries: true,
-      });
-      if (node == null) return false;
-
-      view.dispatch({
-        effects: [
-          setCompositionStateEffect.of({
-            compositionNodeId: node.id,
-            pendingCompositionExitNodeId: null,
-          }),
-          applyMathIntentEffect.of({
-            type: 'enter',
-            nodeId: node.id,
-            selection: view.state.selection,
-          }),
-        ],
-      });
+    compositionstart(_event, _view) {
       return false;
     },
-    compositionend(_event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const nodeId = previewState.compositionNodeId ?? previewState.editingNodeId;
-      if (nodeId == null) return false;
-
-      view.dispatch({
-        effects: applyMathIntentEffect.of({
-          type: 'enter',
-          nodeId,
-          selection: view.state.selection,
-        }),
-      });
-      view.dispatch({
-        effects: setCompositionStateEffect.of({
-          compositionNodeId: null,
-          pendingCompositionExitNodeId: nodeId,
-        }),
-      });
+    compositionend(_event, _view) {
       return false;
     },
-    keydown(event, view) {
-      const previewState = view.state.field(mathPreviewStateField);
-      const main = view.state.selection.main;
-      if (main.empty && previewState.editingNodeId == null) {
-        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'start');
-          const entry =
-            boundaryNode != null
-              ? {
-                  node: boundaryNode,
-                  anchor: getInteriorSelectionAnchor(boundaryNode, 'forward'),
-                }
-              : findNodeForDirectionalEntry(
-                  view.state,
-                  previewState.nodes,
-                  main.head,
-                  'forward'
-                );
-          if (entry != null) {
-            event.preventDefault();
-            view.dispatch({
-              selection: { anchor: entry.anchor },
-              effects: applyMathIntentEffect.of({
-                type: 'enter',
-                nodeId: entry.node.id,
-                selection: EditorSelection.single(entry.anchor),
-              }),
-              scrollIntoView: true,
-            });
-            return true;
-          }
-        }
-
-        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-          const boundaryNode = findNodeAtCaretBoundary(previewState.nodes, main.head, 'end');
-          const entry =
-            boundaryNode != null
-              ? {
-                  node: boundaryNode,
-                  anchor: getInteriorSelectionAnchor(boundaryNode, 'backward'),
-                }
-              : findNodeForDirectionalEntry(
-                  view.state,
-                  previewState.nodes,
-                  main.head,
-                  'backward'
-                );
-          if (entry != null) {
-            event.preventDefault();
-            view.dispatch({
-              selection: { anchor: entry.anchor },
-              effects: applyMathIntentEffect.of({
-                type: 'enter',
-                nodeId: entry.node.id,
-                selection: EditorSelection.single(entry.anchor),
-              }),
-              scrollIntoView: true,
-            });
-            return true;
-          }
-        }
-      }
-
-      const editingNode = getNodeById(previewState.nodes, previewState.editingNodeId);
-      if (editingNode == null) return false;
-
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        view.dispatch({
-          effects: applyMathIntentEffect.of({ type: 'leave-current' }),
-        });
-        return true;
-      }
-
+    keydown(_event, _view) {
       return false;
     },
   });
@@ -1467,14 +1356,19 @@ function createDollarAutoPairKeymap(): Extension {
       run(view): boolean {
         const state = view.state;
         const previewState = state.field(mathPreviewStateField);
+        const main = state.selection.main;
+        const node = findMathNodeBySelection(
+          previewState.nodes,
+          main.from,
+          main.to,
+          { includeCaretBoundaries: true }
+        );
+        const isEditingVisibleMath =
+          node != null &&
+          (previewState.expandedNodeIds.has(node.id) ||
+            previewState.viewStates.get(node.id)?.kind === 'editing-island');
 
-        // Don't auto-pair inside an active math editing island.
-        if (previewState.editingNodeId != null) {
-          return false;
-        }
-
-        // Don't auto-pair during IME composition.
-        if (previewState.compositionNodeId != null) {
+        if (isEditingVisibleMath) {
           return false;
         }
 
@@ -1532,7 +1426,7 @@ function buildMathSourceHighlightDecorations(state: EditorState): DecorationSet 
     const viewState = previewState.viewStates.get(node.id);
     const isSourceVisible =
       viewState?.kind === 'editing-island' ||
-      previewState.selectionRevealNodeIds.has(node.id);
+      previewState.expandedNodeIds.has(node.id);
 
     if (!isSourceVisible) continue;
 
